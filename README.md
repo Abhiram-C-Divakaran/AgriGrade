@@ -1,31 +1,169 @@
 # AgriGrade AI
 
-AgriGrade is a fruit and vegetable quality-grading web application with a React/Vite frontend, an Express/TypeScript API server, local inspection history and dashboard analytics, and a Python FastAPI ML inference service combining an EfficientNet-B0 freshness classifier with a YOLO11 defect segmentation model.
+AgriGrade AI is a web-based fruit and vegetable quality-grading application built for fast, objective, camera-based produce inspection. It supports two interchangeable analysis providers—**Google Gemini Vision** (multi-produce) and a **custom Python FastAPI Apple ML pipeline** (EfficientNet-B0 freshness classifier + YOLO11 defect segmentation)—paired with persistent inspection history and live dashboard analytics.
 
-## AI/ML Architecture
+## Main Features
+
+- **Image-Based Produce Grading (`/grade`):** Upload JPG/JPEG/PNG/WEBP images (drag-and-drop or file picker, up to 10 MB) or capture photos live from a device camera, validate inputs, and view quality score (0–100), grade (`A`, `B`, `C`, `D`, `Reject`), freshness/ripeness stage, detected defects with bounding-box overlays, affected surface area, recommendation, and analysis provider metadata.
+- **Persistent Inspection History (`/history`):** Automatically saves every valid AI grading result to browser `localStorage` (`agrigrade_inspections_v1`) with search by ID or produce, grade and date filters, detailed modal view, single/all delete confirmation, pagination, cross-tab live sync, and RFC 4180 CSV export.
+- **Real-Time Analytics Dashboard (`/dashboard`):** Computes live metrics directly from saved inspections—total inspections, today's count, average quality score, rejection rate, 5-grade breakdown (`A`–`Reject`), grade distribution chart, 7-calendar-day volume & score trend (omitting scores on zero-inspection days), ordered common defect frequencies, recent inspections table, and CSV report export.
+- **Dual-Provider AI/ML Architecture:** Switch seamlessly between `ANALYSIS_PROVIDER=gemini` and `ANALYSIS_PROVIDER=ml`, with strict input/output validation, accurate readiness diagnostics (`/api/health` and `/health`), and zero fabricated predictions when API keys or trained weights are missing.
+
+## System Architecture
 
 ```text
-Browser (React + Vite)
-  ├── /grade      -> Upload or capture produce image, view quality report
-  ├── /history    -> Persistent inspection history (localStorage), filters, CSV export
-  └── /dashboard  -> Real-time grade, 7-day volume/score, and defect analytics
+Browser (React 19 + TypeScript + Vite + Tailwind CSS + Recharts)
+  ├── /              -> Landing page
+  ├── /grade         -> Produce selection, upload/camera capture, grading report
+  ├── /history       -> Persistent inspection history (localStorage), filters, modal, CSV export
+  ├── /dashboard     -> Live analytics calculated from saved inspection records
+  ├── /how-it-works  -> Pipeline overview
+  └── /about         -> Project mission & impact
         │
         ▼
-Express API (/api/health, /api/analyze)
-  ├── ANALYSIS_PROVIDER=gemini
-  │     └── Google Gemini Vision (gemini-2.5-flash) -> validated JSON quality report
-  │
-  └── ANALYSIS_PROVIDER=ml
-        └── Python FastAPI ML Service (ml_backend/main.py)
-              ├── Image validation (MIME, size <= 10 MB, PIL decode & integrity check)
-              ├── Produce check (Apple only for trained ML pipeline)
-              ├── EfficientNet-B0 freshness classifier (models/apple_freshness_best.pt)
-              ├── YOLO11 segmentation defect detector (models/apple_defects_best.pt)
-              │     └── Relative affected surface area = union(defect masks ∩ apple mask) / apple mask
-              └── Explainable quality scoring engine (ml_backend/scoring.py)
+Express API Server (server.ts — TypeScript + Multer + CORS)
+  ├── GET  /api/health   -> Provider readiness, supported produce, upstream ML diagnostics
+  └── POST /api/analyze  -> Validates produce, MIME, magic bytes, <= 10 MB size
+        │
+        ├── ANALYSIS_PROVIDER=gemini
+        │     └── Google Gemini Vision (gemini-2.5-flash) -> strict JSON schema validation
+        │
+        └── ANALYSIS_PROVIDER=ml
+              └── Python FastAPI ML Service (ml_backend/main.py)
+                    ├── GET  /health, /api/health -> Loaded models, weights, deps, device
+                    └── POST /api/analyze         -> Apple-only trained ML pipeline:
+                          ├── PIL image integrity validation
+                          ├── EfficientNet-B0 freshness classifier (models/apple_freshness_best.pt)
+                          ├── YOLO11 segmentation defect detector (models/apple_defects_best.pt)
+                          │     └── Affected area = union(defect masks ∩ apple mask) / apple mask
+                          └── Explainable scoring engine (ml_backend/scoring.py)
 ```
 
-### Quality Scoring & Grade Thresholds
+## Technologies Used
+
+- **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS 4, React Router 7, Recharts 3, Lucide React
+- **Web API Server:** Node.js, Express 4, Multer 2, `@google/genai`, `tsx`, `esbuild`
+- **Python ML Service:** FastAPI, Uvicorn, Pillow, NumPy, PyTorch / Torchvision (`EfficientNet-B0`), Ultralytics (`YOLO11-seg`), OpenCV, scikit-learn, PyYAML
+- **Testing:** TypeScript (`tsc --noEmit`), `tsx` frontend/storage/dashboard test suite, `pytest` + `httpx` Python scoring, API, training-validation, and Express/FastAPI integration tests
+
+## Installation
+
+### Prerequisites
+
+- **Node.js** 20+ and **npm**
+- **Python** 3.10+ (for FastAPI ML service and Python tests; Python 3.10–3.12 recommended when installing PyTorch/Ultralytics for model training and local ML inference)
+
+### 1. Install Web Dependencies
+
+```bash
+npm install
+```
+
+### 2. Install Python Dependencies (Optional unless running the Python ML Service or pytest)
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+pip install -r ml_backend/requirements.txt
+```
+
+## Environment Configuration
+
+Copy `.env.example` to `.env` (never commit `.env` to Git):
+
+```bash
+cp .env.example .env
+```
+
+### Option A: Google Gemini Vision Provider (Multi-Produce)
+
+```env
+ANALYSIS_PROVIDER="gemini"
+GEMINI_API_KEY="your_real_gemini_api_key"
+PORT="3000"
+VITE_API_URL=""
+```
+
+### Option B: Custom Python Apple ML Provider (Apple Only)
+
+```env
+ANALYSIS_PROVIDER="ml"
+ML_API_URL="http://localhost:8000"
+PORT="3000"
+VITE_API_URL=""
+```
+
+## Running the Application
+
+### 1. Start Frontend + Express Backend
+
+**Development mode** (Express serves `/api/*` and mounts Vite dev middleware on `http://localhost:3000`):
+
+```bash
+npm run dev
+```
+
+**Production build & start:**
+
+```bash
+npm run build
+# Windows PowerShell:
+$env:NODE_ENV="production"; npm start
+# macOS / Linux:
+# NODE_ENV=production npm start
+```
+
+### 2. Start Python FastAPI ML Service (Required when `ANALYSIS_PROVIDER="ml"`)
+
+```bash
+python -m uvicorn ml_backend.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Health checks:
+- Express API: `http://localhost:3000/api/health`
+- Python ML Service: `http://localhost:8000/health`
+
+## Testing Commands
+
+Run all automated checks from the repository root:
+
+```bash
+npm run lint
+npm run build
+npm run test:frontend
+python -m pytest tests/ -v
+```
+
+*(Note: `tests/test_api_integration.py` automatically tests the built Express bundle `dist/server.cjs` and live `uvicorn` FastAPI service; run `npm run build` before `pytest` so those integration tests execute rather than skip.)*
+
+## End-to-End Demo Workflow
+
+Use this walkthrough during evaluation:
+
+1. **Configure & Start:** Set `ANALYSIS_PROVIDER="gemini"` with a valid `GEMINI_API_KEY` in `.env` and start the web app with `npm run dev`. Open `http://localhost:3000`.
+2. **Navigate to Grade Produce:** Click **Grade Produce** (confirm the top-right status pill displays **AI Ready: Gemini**).
+3. **Select Produce Type:** Choose a produce item (for example, **Apple** or **Mango**).
+4. **Upload or Capture Image:** Drag and drop / browse for a JPG, PNG, or WEBP photo (or click **Take Photo** to capture from webcam) and confirm the preview and file size appear.
+5. **Run Quality Analysis:** Click **Analyze Quality** and observe the loading progress state.
+6. **Review Grading Report:** Inspect the Quality Grade (`A`–`Reject`), Quality Score (`0–100`), provider/model badge, freshness/ripeness stage, affected surface area, detected defects with bounding-box overlays, recommendation, and explanation. Confirm the green **Saved to inspection history (`INS-...`)** banner appears.
+7. **Open Inspection History (`/history`):** Click **View History** to see the saved record. Refresh the browser (`F5`) to confirm persistence. Test search (by ID or produce), Grade filter, and Date filter.
+8. **View Inspection Details:** Click the eye icon on any row to open the Inspection Details modal with full breakdown.
+9. **Open Dashboard Analytics (`/dashboard`):** Verify that Total Inspected, Average Quality Score, Rejection Rate, 5-grade breakdown, Quality Grade Distribution chart, 7-day trend chart, Common Defects chart, and Recent Inspections table reflect the real saved inspections.
+10. **Export CSV:** Click **Export CSV** on `/history` or **Export Report** on `/dashboard` and open the downloaded `.csv` file.
+11. *(Optional — Demonstrate Custom ML Provider Readiness Honestly):* Switch `.env` to `ANALYSIS_PROVIDER="ml"`, start the Python FastAPI service (`uvicorn ml_backend.main:app --port 8000`), restart Express, and open `/grade`. If trained `.pt` weights are not placed in `models/`, the UI accurately reports **ML Pipeline Not Ready** with the exact missing weight filenames (`models/apple_freshness_best.pt`, `models/apple_defects_best.pt`) and refuses to fabricate predictions.
+
+## AI/ML Pipeline Details, Training & Evaluation
+
+### Supported Produce Types
+
+- **Gemini provider:** All 11 produce options in the UI.
+- **Custom ML provider:** Currently **Apple only** (`422 UNSUPPORTED_PRODUCE` for other produce).
+
+### Quality Scoring & Grade Thresholds (`ml_backend/scoring.py`)
 
 | Score Range | Grade | Recommendation |
 | --- | --- | --- |
@@ -35,35 +173,24 @@ Express API (/api/health, /api/analyze)
 | 30 – 54 | **D** | Poor quality; avoid normal retail |
 | 0 – 29 | **Reject** | Reject for normal retail |
 
-Hard safety rules cap quality scores for severe decay regardless of minor defect totals:
-- `mold >= 5%` or `rot >= 10%` → capped at `<= 54` (Grade D or lower)
-- `mold >= 15%`, `rot >= 30%`, `severe_area >= 40%`, or `freshness == decayed` → capped at `<= 29` (Reject)
-- `freshness == overripe` → capped at `<= 74` (Grade C or lower)
+Hard caps: `mold >= 5%` or `rot >= 10%` → `<= 54`; `mold >= 15%`, `rot >= 30%`, `severe_area >= 40%`, or `decayed` freshness → `<= 29`; `overripe` freshness → `<= 74`.
 
-## Supported Produce Types
+### Required Model Files & Readiness Behavior
 
-- **Gemini provider (`ANALYSIS_PROVIDER=gemini`):** Supports all produce types listed in the UI (`Apple`, `Banana`, `Mango`, `Tomato`, `Orange`, `Potato`, `Onion`, `Guava`, `Pomegranate`, `Capsicum`, `Other`).
-- **Custom ML provider (`ANALYSIS_PROVIDER=ml`):** Currently supports **Apple only**. Requests for other produce types return HTTP `422` clearly explaining that trained models are only available for Apple.
-
-## Required Model Files
-
-Trained model weights are intentionally **not committed to Git**. Place both trained checkpoints in `models/` before enabling `ANALYSIS_PROVIDER=ml`:
+Place trained checkpoints in `models/` (excluded from Git):
 
 ```text
 models/
-├── apple_freshness_best.pt   # EfficientNet-B0 checkpoint with 'state_dict' and 'classes'
-└── apple_defects_best.pt     # YOLO11 segmentation checkpoint ('apple' + 8 defect classes)
+├── apple_freshness_best.pt   # EfficientNet-B0 freshness classifier
+└── apple_defects_best.pt     # YOLO11 defect segmentation model
 ```
 
-## Model Readiness Behavior
+The FastAPI service loads models once at startup (no per-request reloading), reports `ai_ready: true` (`200`) only when **both** models are loaded, and reports `ai_ready: false` (`503`) if either model or dependency is missing.
 
-- Models are loaded once at service startup (or when a weight file appears/changes) and cached in memory rather than reloaded per request.
-- The pipeline reports `ai_ready: true` (HTTP `200`) **only** when **both** `apple_freshness_best.pt` and `apple_defects_best.pt` are loaded cleanly.
-- A partially loaded pipeline (e.g., freshness loaded but defect weights missing) reports `ai_ready: false` (HTTP `503`).
-- When weights or Python ML dependencies are missing, the service returns explicit diagnostic errors and **never fabricates predictions**.
+<details>
+<summary>Example <code>GET /health</code> responses (Ready 200 vs Unavailable 503)</summary>
 
-### Example `/health` Response — Ready (HTTP `200`)
-
+**Ready (HTTP 200):**
 ```json
 {
   "status": "ok",
@@ -88,8 +215,7 @@ models/
 }
 ```
 
-### Example `/health` Response — Unavailable / Missing Weights (HTTP `503`)
-
+**Unavailable / Missing Weights (HTTP 503):**
 ```json
 {
   "status": "degraded",
@@ -117,149 +243,32 @@ models/
 }
 ```
 
-## Dataset Preparation
+</details>
 
-Large datasets are ignored by Git. See [data/README.md](data/README.md) for dataset quality guidelines.
+### Dataset Preparation, Training & Evaluation Commands
 
-### 1. Apple Freshness Classification Dataset
-
-Place deduplicated original apple photos under:
-
-```text
-data/raw/apple_freshness/
-├── fresh/
-├── ripe/
-├── overripe/
-└── decayed/
-```
-
-Prepare deterministic, deduplicated train/val/test splits (`70% / 15% / 15%`, fixed seed `42`):
+See [data/README.md](data/README.md) for full dataset guidelines.
 
 ```bash
+# 1. Prepare deduplicated Apple freshness train/val/test splits (70/15/15, seed 42)
 python training/prepare_classifier_dataset.py
-```
 
-### 2. Apple Defect Segmentation Dataset
-
-Prepare YOLO polygon segmentation images and labels using the 9 classes in `training/apple_defects.yaml` (`0: apple`, `1: rot`, `2: mold`, `3: bruise`, `4: dark_spot`, `5: cut`, `6: crack`, `7: discoloration`, `8: pest_damage`):
-
-```text
-data/processed/apple_defects/
-├── images/
-│   ├── train/
-│   ├── val/
-│   └── test/
-└── labels/
-    ├── train/
-    ├── val/
-    └── test/
-```
-
-Each labeled image must include an `apple` polygon and polygons for any visible defects.
-
-## Training Commands
-
-Install Python ML dependencies in a Python 3.10–3.12 virtual environment first:
-
-```bash
-pip install -r ml_backend/requirements.txt
-```
-
-### Train Freshness Classifier (EfficientNet-B0)
-
-Validates all 4 classes and splits, handles class imbalance via inverse-frequency class weights, uses fixed seeds (`42`), saves the best validation checkpoint to `models/apple_freshness_best.pt`, and evaluates on the held-out test split:
-
-```bash
+# 2. Train EfficientNet-B0 freshness classifier -> models/apple_freshness_best.pt
 python training/train_freshness.py
-```
 
-### Train Defect Segmentation Model (YOLO11-seg)
-
-Validates `training/apple_defects.yaml` class mappings, split presence, and polygon labels, trains `yolo11n-seg.pt`, copies the best trained checkpoint (`weights/best.pt`) to `models/apple_defects_best.pt`, and evaluates on the held-out test split if present:
-
-```bash
-python training/train_defects.py
-```
-
-## Evaluation Commands
-
-### Evaluate Freshness Classifier (Held-out Test Split)
-
-Reports sample count, accuracy, macro & weighted precision/recall/F1, per-class metrics, and confusion matrix (also written to `runs/apple_freshness_eval.json`):
-
-```bash
+# 3. Evaluate freshness classifier on held-out test split (accuracy, P/R/F1, confusion matrix)
 python training/evaluate_freshness.py
-```
 
-### Evaluate Defect Segmentation Model (Held-out Test Split)
+# 4. Train YOLO11 defect segmentation -> models/apple_defects_best.pt
+python training/train_defects.py
 
-Validates model/config class mappings and reports box & segmentation precision, recall, mAP50, mAP50-95, and per-class metrics (also written to `runs/apple_defects_eval/metrics.json`):
-
-```bash
+# 5. Evaluate YOLO11 segmentation on held-out test split (box & mask P/R/mAP50/mAP50-95)
 python training/evaluate_defects.py
-```
-
-## Running the Complete Application Locally
-
-### 1. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-For Gemini vision grading:
-
-```env
-ANALYSIS_PROVIDER=gemini
-GEMINI_API_KEY=your_real_gemini_api_key
-PORT=3000
-VITE_API_URL=
-```
-
-For the custom Apple ML pipeline:
-
-```env
-ANALYSIS_PROVIDER=ml
-ML_API_URL=http://localhost:8000
-PORT=3000
-VITE_API_URL=
-```
-
-### 2. Start the Web Application (Frontend + Express API)
-
-```bash
-npm install
-npm run dev
-```
-
-Or build and run in production mode:
-
-```bash
-npm run build
-NODE_ENV=production npm start
-```
-
-The web app runs on `http://localhost:3000`.
-
-### 3. Start the Python FastAPI ML Service
-
-```bash
-python -m uvicorn ml_backend.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-Verify ML readiness at `http://localhost:8000/health` and Express health at `http://localhost:3000/api/health`.
-
-### 4. Run Automated Tests & Checks
-
-```bash
-npm run lint
-npm run build
-python -m pytest tests/ -v
 ```
 
 ## Known Limitations
 
-- **Apple-only custom ML scope:** The trained PyTorch/YOLO pipeline supports Apple only; other produce types require `ANALYSIS_PROVIDER=gemini` until produce-specific labeled datasets and weights are trained.
-- **Model weights & datasets not bundled:** Training data and `.pt` checkpoints are excluded from Git, so actual local ML model accuracy/mAP metrics remain unverified until trained on your dataset and evaluated with the scripts above.
-- **Browser-local history & dashboard storage:** Inspection records are persisted in browser `localStorage` (`agrigrade_inspections_v1`) without storing original base64 images.
-- **Size estimation requires a calibration marker:** Single-image grading estimates defect percentages relative to the detected produce mask and does not measure absolute physical size in millimeters without a reference marker.
+- **Trained ML weights and datasets are not bundled:** Local ML inference (`ANALYSIS_PROVIDER=ml`) remains unavailable until you supply datasets, install `ml_backend/requirements.txt` (recommended Python 3.10–3.12), and train both models.
+- **Custom ML scope is Apple only:** Other produce types use the Gemini provider until produce-specific models are trained.
+- **Browser-local persistence:** Inspection history and dashboard analytics use browser `localStorage` (`agrigrade_inspections_v1`) without storing original base64 images and without a remote multi-user database.
+- **No absolute physical size measurement:** Single-image grading estimates defect surface percentage relative to the visible produce mask; physical size measurement requires a calibration marker.
