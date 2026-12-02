@@ -454,8 +454,14 @@ function mapGeminiError(error: unknown): ServiceError {
 type MlHealthCheck = {
   ready: boolean;
   reachable: boolean;
-  code: "READY" | "ML_SERVICE_UNAVAILABLE" | "ML_MODELS_MISSING";
+  code:
+    | "READY"
+    | "ML_SERVICE_UNAVAILABLE"
+    | "ML_MODELS_MISSING"
+    | "ML_DEPENDENCIES_MISSING"
+    | "ML_PARTIALLY_LOADED";
   message: string;
+  supportedProduce: string[];
   details: unknown;
 };
 
@@ -474,9 +480,15 @@ async function getMlHealth(): Promise<MlHealthCheck> {
         reachable: true,
         code: "ML_SERVICE_UNAVAILABLE",
         message: "Python ML service returned an invalid health response.",
+        supportedProduce: ["apple"],
         details: null,
       };
     }
+
+    const supportedProduce =
+      isRecord(details) && Array.isArray(details.supported_produce)
+        ? details.supported_produce.filter((item): item is string => typeof item === "string")
+        : ["apple"];
 
     const ready = response.ok && isRecord(details) && details.ai_ready === true;
     if (ready) {
@@ -485,6 +497,7 @@ async function getMlHealth(): Promise<MlHealthCheck> {
         reachable: true,
         code: "READY",
         message: "Trained Apple ML service is ready.",
+        supportedProduce,
         details,
       };
     }
@@ -494,11 +507,31 @@ async function getMlHealth(): Promise<MlHealthCheck> {
         ? details.message.trim()
         : "ML model weights are not installed or failed to load.";
 
+    let code: MlHealthCheck["code"] = "ML_MODELS_MISSING";
+    if (isRecord(details) && isRecord(details.models)) {
+      const modelsInfo = details.models;
+      const missingFiles = Array.isArray(modelsInfo.missing_files) ? modelsInfo.missing_files : [];
+      const missingDeps = Array.isArray(modelsInfo.missing_dependencies)
+        ? modelsInfo.missing_dependencies
+        : [];
+      const freshnessLoaded = modelsInfo.freshness_model_loaded === true || modelsInfo.freshness_model === true;
+      const defectLoaded = modelsInfo.defect_model_loaded === true || modelsInfo.defect_model === true;
+
+      if (freshnessLoaded !== defectLoaded) {
+        code = "ML_PARTIALLY_LOADED";
+      } else if (missingFiles.length > 0) {
+        code = "ML_MODELS_MISSING";
+      } else if (missingDeps.length > 0) {
+        code = "ML_DEPENDENCIES_MISSING";
+      }
+    }
+
     return {
       ready: false,
       reachable: true,
-      code: "ML_MODELS_MISSING",
+      code,
       message: upstreamMessage,
+      supportedProduce,
       details,
     };
   } catch (error: unknown) {
@@ -509,6 +542,7 @@ async function getMlHealth(): Promise<MlHealthCheck> {
       message: isTimeoutError(error)
         ? "Python ML service health check timed out."
         : "Python ML service is unreachable. Start the FastAPI server on the configured ML_API_URL.",
+      supportedProduce: ["apple"],
       details: null,
     };
   }
@@ -579,10 +613,20 @@ async function analyzeWithMl(file: Express.Multer.File, produceType: string): Pr
       );
     }
     if (response.status === 422) {
+      const isUnsupportedProduce = Boolean(
+        upstreamDetail && upstreamDetail.toLowerCase().includes("supports apple only"),
+      );
       throw new ServiceError(
         422,
-        "UNPROCESSABLE_REQUEST",
+        isUnsupportedProduce ? "UNSUPPORTED_PRODUCE" : "PRODUCE_NOT_DETECTED",
         upstreamDetail || "The ML pipeline could not process this produce image.",
+      );
+    }
+    if (response.status === 502) {
+      throw new ServiceError(
+        502,
+        "INVALID_ML_OUTPUT",
+        upstreamDetail || "The Python ML model returned an invalid inference output.",
       );
     }
     if (response.status === 503) {
@@ -633,6 +677,7 @@ async function startServer() {
         provider: "ml",
         model: "EfficientNet-B0 + YOLO11",
         ai_ready: ml.ready,
+        supported_produce: ml.supportedProduce,
         code: ml.code,
         message: ml.message,
         upstream: ml.details,
@@ -657,6 +702,7 @@ async function startServer() {
       provider: "gemini",
       model: GEMINI_MODEL,
       ai_ready: aiReady,
+      supported_produce: Array.from(ALLOWED_PRODUCE_TYPES),
       code: aiReady ? "READY" : "AI_NOT_CONFIGURED",
       message: aiReady
         ? "Gemini image analysis is configured and ready."

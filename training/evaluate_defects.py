@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_YAML = ROOT / "training" / "apple_defects.yaml"
+DATA_ROOT = ROOT / "data" / "processed" / "apple_defects"
+RUNS_DIR = ROOT / "runs"
+GENERATED_YAML = RUNS_DIR / "apple_defects.generated.yaml"
+MODEL_WEIGHTS = ROOT / "models" / "apple_defects_best.pt"
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+EXPECTED_NAMES: Dict[int, str] = {
+    0: "apple",
+    1: "rot",
+    2: "mold",
+    3: "bruise",
+    4: "dark_spot",
+    5: "cut",
+    6: "crack",
+    7: "discoloration",
+    8: "pest_damage",
+}
+
+
+def load_and_validate_yaml_config(config_path: Path = CONFIG_YAML) -> Dict[int, str]:
+    if not config_path.exists():
+        raise FileNotFoundError(f"Defect dataset config not found: {config_path}")
+
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("names"), dict):
+        raise ValueError(f"Invalid YOLO dataset YAML at {config_path}: missing 'names' mapping.")
+
+    parsed_names = {int(k): str(v).strip() for k, v in raw["names"].items()}
+    if parsed_names != EXPECTED_NAMES:
+        raise ValueError(
+            f"Class mapping mismatch in {config_path}. "
+            f"Expected {EXPECTED_NAMES}, found {parsed_names}."
+        )
+    return parsed_names
+
+
+def list_images(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    return sorted(
+        p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+
+
+def validate_segmentation_labels(label_dir: Path, valid_class_ids: set[int]) -> int:
+    if not label_dir.is_dir():
+        raise FileNotFoundError(f"Label directory not found: {label_dir}")
+
+    label_files = sorted(label_dir.glob("*.txt"))
+    if not label_files:
+        raise ValueError(f"No YOLO segmentation label files found in {label_dir}.")
+
+    for label_file in label_files:
+        for line_num, raw_line in enumerate(
+            label_file.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            try:
+                class_id = int(parts[0])
+                coords = [float(v) for v in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed label at {label_file}:{line_num}: expected integer class_id and float polygon coords."
+                ) from exc
+
+            if class_id not in valid_class_ids:
+                raise ValueError(
+                    f"Invalid class_id {class_id} at {label_file}:{line_num}. "
+                    f"Valid IDs: {sorted(valid_class_ids)}."
+                )
+            if len(coords) < 6 or len(coords) % 2 != 0:
+                raise ValueError(
+                    f"Invalid segmentation polygon at {label_file}:{line_num}: "
+                    f"expected >= 6 even coordinate values, got {len(coords)}."
+                )
+
+    return len(label_files)
+
+
+def validate_split_directory(data_root: Path, split: str, valid_class_ids: set[int]) -> int:
+    images_dir = data_root / "images" / split
+    labels_dir = data_root / "labels" / split
+    if not images_dir.exists() or not labels_dir.exists():
+        raise FileNotFoundError(
+            f"YOLO segmentation '{split}' split is missing. Expected {images_dir} and {labels_dir}."
+        )
+
+    images = list_images(images_dir)
+    if not images:
+        raise ValueError(f"YOLO segmentation '{split}' image folder is empty: {images_dir}")
+
+    validate_segmentation_labels(labels_dir, valid_class_ids)
+    return len(images)
+
+
+def write_dataset_yaml(data_root: Path = DATA_ROOT, names: Dict[int, str] | None = None) -> Path:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "path": str(data_root.resolve()),
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "names": names or EXPECTED_NAMES,
+    }
+    GENERATED_YAML.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return GENERATED_YAML
+
+
+def _safe_metric(obj: Any, attr: str) -> float | None:
+    value = getattr(obj, attr, None)
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(numeric, 4)
+
+
+def _extract_per_class_metrics(metric_group: Any, names: Dict[int, str]) -> Dict[str, Dict[str, float | None]]:
+    per_class: Dict[str, Dict[str, float | None]] = {}
+    class_indices = getattr(metric_group, "ap_class_index", None)
+    ap50_values = getattr(metric_group, "ap50", None)
+    ap_values = getattr(metric_group, "ap", None)
+
+    if class_indices is None:
+        return per_class
+
+    for pos, raw_cls_idx in enumerate(class_indices):
+        cls_idx = int(raw_cls_idx)
+        cls_name = names.get(cls_idx, str(cls_idx))
+        ap50 = round(float(ap50_values[pos]), 4) if ap50_values is not None and pos < len(ap50_values) else None
+        ap50_95 = round(float(ap_values[pos]), 4) if ap_values is not None and pos < len(ap_values) else None
+        per_class[cls_name] = {
+            "mAP50": ap50,
+            "mAP50-95": ap50_95,
+        }
+    return per_class
+
+
+def evaluate_model(
+    weights_path: Path = MODEL_WEIGHTS,
+    data_root: Path = DATA_ROOT,
+    split: str = "test",
+) -> Dict[str, Any]:
+    names = load_and_validate_yaml_config()
+    if not weights_path.exists():
+        raise FileNotFoundError(
+            f"Defect segmentation weights not found at {weights_path}. Run training/train_defects.py first."
+        )
+
+    image_count = validate_split_directory(data_root, split, set(names.keys()))
+    data_yaml = write_dataset_yaml(data_root=data_root, names=names)
+
+    from ultralytics import YOLO
+
+    model = YOLO(str(weights_path))
+    model_names = {int(k): str(v).strip() for k, v in model.names.items()}
+    if model_names != names:
+        raise RuntimeError(
+            f"Model class mapping mismatch. Checkpoint={model_names}, config={names}"
+        )
+
+    metrics = model.val(
+        data=str(data_yaml),
+        split=split,
+        imgsz=640,
+        project=str(RUNS_DIR),
+        name="apple_defects_eval",
+        plots=True,
+    )
+
+    box_group = getattr(metrics, "box", None)
+    seg_group = getattr(metrics, "seg", None)
+
+    summary: Dict[str, Any] = {
+        "weights": str(weights_path),
+        "split": split,
+        "images_evaluated": image_count,
+        "box": {
+            "precision": _safe_metric(box_group, "mp"),
+            "recall": _safe_metric(box_group, "mr"),
+            "mAP50": _safe_metric(box_group, "map50"),
+            "mAP50-95": _safe_metric(box_group, "map"),
+            "per_class": _extract_per_class_metrics(box_group, names),
+        },
+        "segmentation": {
+            "precision": _safe_metric(seg_group, "mp"),
+            "recall": _safe_metric(seg_group, "mr"),
+            "mAP50": _safe_metric(seg_group, "map50"),
+            "mAP50-95": _safe_metric(seg_group, "map"),
+            "per_class": _extract_per_class_metrics(seg_group, names),
+        },
+    }
+
+    print(f"\n--- Apple Defect Segmentation Evaluation ({split} split, {image_count} images) ---")
+    print("Box metrics:", {k: v for k, v in summary["box"].items() if k != "per_class"})
+    print(
+        "Segmentation metrics:",
+        {k: v for k, v in summary["segmentation"].items() if k != "per_class"},
+    )
+    if summary["segmentation"]["per_class"]:
+        print("\nPer-class segmentation performance:")
+        for cls_name, vals in summary["segmentation"]["per_class"].items():
+            print(f"  {cls_name:<15} mAP50={vals['mAP50']}  mAP50-95={vals['mAP50-95']}")
+
+    save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
+    save_dir.mkdir(parents=True, exist_ok=True)
+    report_path = save_dir / "metrics.json"
+    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"Saved evaluation metrics to: {report_path}")
+    return summary
+
+
+def main() -> None:
+    evaluate_model()
+
+
+if __name__ == "__main__":
+    main()

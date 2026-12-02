@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from pathlib import Path
 import csv
 import hashlib
 import random
 import shutil
+from pathlib import Path
 
 from PIL import Image
 
 SEED = 42
 TRAIN_RATIO = 0.70
 VAL_RATIO = 0.15
+MIN_SAMPLES_PER_CLASS = 3
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 CLASSES = ["fresh", "ripe", "overripe", "decayed"]
 
@@ -39,32 +40,55 @@ def perceptual_hash(path: Path) -> str:
     return f"{int(bits, 2):064x}"
 
 
-def split_items(items: list[Path]) -> tuple[list[Path], list[Path], list[Path]]:
+def split_items(items: list[Path], seed: int = SEED) -> tuple[list[Path], list[Path], list[Path]]:
     shuffled = list(items)
-    random.Random(SEED).shuffle(shuffled)
+    random.Random(seed).shuffle(shuffled)
     count = len(shuffled)
-    train_end = int(count * TRAIN_RATIO)
-    val_end = train_end + int(count * VAL_RATIO)
-    return shuffled[:train_end], shuffled[train_end:val_end], shuffled[val_end:]
+    if count == 0:
+        return [], [], []
+    if count < 3:
+        return shuffled, [], []
+
+    val_count = max(1, int(count * VAL_RATIO))
+    test_count = max(1, int(count * (1.0 - TRAIN_RATIO - VAL_RATIO)))
+    train_count = count - val_count - test_count
+    if train_count < 1:
+        train_count = 1
+        remaining = count - train_count
+        val_count = max(1, remaining // 2)
+        test_count = remaining - val_count
+
+    train = shuffled[:train_count]
+    val = shuffled[train_count : train_count + val_count]
+    test = shuffled[train_count + val_count :]
+    return train, val, test
+
+
+def validate_source_classes(source_dir: Path = SOURCE) -> None:
+    if not source_dir.exists():
+        raise FileNotFoundError(
+            f"Raw freshness dataset folder not found: {source_dir}. "
+            f"Create subfolders {CLASSES} with original apple images first."
+        )
+
+    missing_classes = [name for name in CLASSES if not (source_dir / name).is_dir()]
+    if missing_classes:
+        raise FileNotFoundError(
+            f"Missing required freshness class folder(s) under {source_dir}: "
+            + ", ".join(missing_classes)
+        )
 
 
 def main() -> None:
-    if OUTPUT.exists():
-        shutil.rmtree(OUTPUT)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    validate_source_classes(SOURCE)
 
     seen_sha: set[str] = set()
     seen_phash: set[str] = set()
-    rows: list[dict[str, str]] = []
+    per_class_items: dict[str, tuple[list[tuple[Path, str]], int]] = {}
 
     for class_name in CLASSES:
         class_dir = SOURCE / class_name
-        if not class_dir.exists():
-            print(f"WARNING: missing source folder: {class_dir}")
-            continue
-
-        unique: list[Path] = []
+        unique: list[tuple[Path, str]] = []
         skipped = 0
 
         for path in sorted(class_dir.rglob("*")):
@@ -84,9 +108,28 @@ def main() -> None:
 
             seen_sha.add(exact)
             seen_phash.add(visual)
-            unique.append(path)
+            unique.append((path, exact))
 
-        train, val, test = split_items(unique)
+        if len(unique) < MIN_SAMPLES_PER_CLASS:
+            raise ValueError(
+                f"Insufficient unique images for class '{class_name}': found {len(unique)}, "
+                f"need at least {MIN_SAMPLES_PER_CLASS} to populate train, val, and test splits."
+            )
+
+        per_class_items[class_name] = (unique, skipped)
+
+    if OUTPUT.exists():
+        shutil.rmtree(OUTPUT)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, str]] = []
+
+    for class_name in CLASSES:
+        unique, skipped = per_class_items[class_name]
+        sha_by_path = {path: digest for path, digest in unique}
+        paths_only = [path for path, _ in unique]
+        train, val, test = split_items(paths_only, seed=SEED)
 
         for split_name, paths in (("train", train), ("val", val), ("test", test)):
             destination_dir = OUTPUT / split_name / class_name
@@ -102,7 +145,7 @@ def main() -> None:
                         "class": class_name,
                         "split": split_name,
                         "source_path": str(source_path.relative_to(ROOT)),
-                        "sha256": sha256(source_path),
+                        "sha256": sha_by_path[source_path],
                     }
                 )
 
@@ -119,7 +162,7 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"Wrote manifest: {MANIFEST}")
+    print(f"Wrote manifest: {MANIFEST} ({len(rows)} samples)")
 
 
 if __name__ == "__main__":

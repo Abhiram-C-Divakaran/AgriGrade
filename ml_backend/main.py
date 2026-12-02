@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,14 +8,30 @@ from fastapi.responses import JSONResponse
 
 from .analyzer import (
     InvalidImageError,
+    InvalidInferenceOutputError,
     ProduceDetectionError,
     analyze_image,
+    initialize_models,
     model_status,
 )
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AgriGrade Apple ML API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    status = initialize_models()
+    logger.info(
+        "AgriGrade Apple ML startup: ready=%s device=%s missing_files=%s missing_deps=%s",
+        status["ready"],
+        status["device"],
+        status["missing_files"],
+        status["missing_dependencies"],
+    )
+    yield
+
+
+app = FastAPI(title="AgriGrade Apple ML API", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,15 +51,24 @@ MAX_BYTES = 10 * 1024 * 1024
 def _health_message(models: dict) -> str:
     if models.get("ready"):
         return "Trained Apple ML service is ready."
+
+    freshness_ok = bool(models.get("freshness_model_loaded"))
+    defect_ok = bool(models.get("defect_model_loaded"))
+    partial_prefix = ""
+    if freshness_ok != defect_ok:
+        loaded_name = "freshness model" if freshness_ok else "defect segmentation model"
+        missing_name = "defect segmentation model" if freshness_ok else "freshness model"
+        partial_prefix = f"Partially loaded ({loaded_name} loaded, {missing_name} unavailable). "
+
     missing_files = models.get("missing_files") or []
     missing_deps = models.get("missing_dependencies") or []
     if missing_files:
-        return f"Missing model weight file(s): {', '.join(missing_files)}."
+        return f"{partial_prefix}Missing model weight file(s): {', '.join(missing_files)}."
     if missing_deps:
-        return f"Missing ML dependencies: {', '.join(missing_deps)}."
+        return f"{partial_prefix}Missing ML dependencies: {', '.join(missing_deps)}."
     if models.get("errors"):
-        return "Model weights failed to load. Check Python ML service logs."
-    return "ML models are not ready."
+        return f"{partial_prefix}Model weights failed to load. Check Python ML service logs."
+    return f"{partial_prefix}ML models are not ready."
 
 
 def _health_response():
@@ -51,6 +77,7 @@ def _health_response():
         "status": "ok" if models["ready"] else "degraded",
         "service": "AgriGrade Apple ML",
         "ai_ready": models["ready"],
+        "supported_produce": models.get("supported_produce", ["apple"]),
         "message": _health_message(models),
         "models": models,
     }
@@ -96,6 +123,12 @@ async def analyze(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ProduceDetectionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except InvalidInferenceOutputError:
+        logger.exception("ML model produced invalid inference output")
+        raise HTTPException(
+            status_code=502,
+            detail="The ML model returned an invalid inference output. Please retry with a clearer image.",
+        )
     except Exception as exc:
         logger.exception("Unhandled error during ML image analysis")
         raise HTTPException(

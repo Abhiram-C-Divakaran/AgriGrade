@@ -76,6 +76,7 @@ interface ServerHealth {
   model?: string;
   code?: string;
   message?: string;
+  supportedProduce?: string[];
 }
 
 const API_BASE_URL = (import.meta.env?.VITE_API_URL || '').replace(/\/$/, '');
@@ -181,6 +182,9 @@ export default function Grade() {
       const model = typeof payload?.model === 'string' ? payload.model : undefined;
       const code = typeof payload?.code === 'string' ? payload.code : undefined;
       const message = typeof payload?.message === 'string' ? payload.message : undefined;
+      const supportedProduce = Array.isArray(payload?.supported_produce)
+        ? payload.supported_produce.filter((item): item is string => typeof item === 'string')
+        : undefined;
 
       if (res.ok && payload?.ai_ready === true) {
         setServerHealth({
@@ -189,6 +193,7 @@ export default function Grade() {
           model,
           code,
           message,
+          supportedProduce,
         });
       } else {
         setServerHealth({
@@ -196,6 +201,7 @@ export default function Grade() {
           provider,
           model,
           code,
+          supportedProduce,
           message:
             message ||
             'The backend server is running, but the configured analysis provider is not ready.',
@@ -670,10 +676,19 @@ export default function Grade() {
         ? 'AI Ready: ML Pipeline'
         : 'AI Ready: Gemini'
       : serverHealth.state === 'degraded'
-        ? 'AI Provider Not Ready'
+        ? serverHealth.provider === 'ml'
+          ? 'ML Pipeline Not Ready'
+          : serverHealth.provider === 'gemini'
+            ? 'Gemini Not Ready'
+            : 'AI Provider Not Ready'
         : serverHealth.state === 'offline'
           ? 'Backend Offline'
           : 'Checking Server...';
+
+  const isMlProvider = serverHealth.provider === 'ml';
+  const supportedMlProduce = new Set(
+    (serverHealth.supportedProduce || ['apple']).map((item) => item.toLowerCase()),
+  );
 
   return (
     <div className="max-w-5xl mx-auto px-4 py-12 relative">
@@ -764,23 +779,49 @@ export default function Grade() {
       {/* Step 1: Select Produce */}
       {step === 1 && (
         <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-          <h2 className="text-xl font-semibold mb-6">What type of produce are you grading?</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
+            <h2 className="text-xl font-semibold">What type of produce are you grading?</h2>
+            {isMlProvider && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
+                <Cpu className="w-3.5 h-3.5" />
+                Custom ML mode currently supports Apple only
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-            {produceOptions.map((p) => (
-              <button
-                type="button"
-                key={p}
-                onClick={() => handleProduceSelect(p)}
-                className="bg-white border border-slate-200 rounded-xl p-6 text-center hover:border-emerald-500 hover:shadow-md transition-all group"
-              >
-                <div className="w-12 h-12 bg-slate-50 rounded-full mx-auto mb-4 flex items-center justify-center group-hover:bg-emerald-50 transition-colors">
-                  <LeafIcon name={p} />
-                </div>
-                <span className="font-medium text-slate-700 group-hover:text-emerald-700">
-                  {p}
-                </span>
-              </button>
-            ))}
+            {produceOptions.map((p) => {
+              const supportedByActiveMl = !isMlProvider || supportedMlProduce.has(p.toLowerCase());
+              return (
+                <button
+                  type="button"
+                  key={p}
+                  onClick={() => handleProduceSelect(p)}
+                  className={`bg-white border rounded-xl p-6 text-center transition-all group ${
+                    supportedByActiveMl
+                      ? 'border-slate-200 hover:border-emerald-500 hover:shadow-md'
+                      : 'border-slate-200/80 opacity-75 hover:border-amber-400 hover:shadow-sm'
+                  }`}
+                >
+                  <div className="w-12 h-12 bg-slate-50 rounded-full mx-auto mb-4 flex items-center justify-center group-hover:bg-emerald-50 transition-colors">
+                    <LeafIcon name={p} />
+                  </div>
+                  <span className="font-medium text-slate-700 group-hover:text-emerald-700 block">
+                    {p}
+                  </span>
+                  {isMlProvider && (
+                    <span
+                      className={`inline-block mt-2 text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                        supportedByActiveMl
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-slate-100 text-slate-500'
+                      }`}
+                    >
+                      {supportedByActiveMl ? 'ML Supported' : 'Gemini Only'}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
