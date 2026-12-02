@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import logging
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .analyzer import analyze_image, model_status
+from .analyzer import (
+    InvalidImageError,
+    ProduceDetectionError,
+    analyze_image,
+    model_status,
+)
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="AgriGrade Apple ML API", version="0.1.0")
 
@@ -19,8 +27,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
+ALLOWED_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 MAX_BYTES = 10 * 1024 * 1024
+
+
+def _health_message(models: dict) -> str:
+    if models.get("ready"):
+        return "Trained Apple ML service is ready."
+    missing_files = models.get("missing_files") or []
+    missing_deps = models.get("missing_dependencies") or []
+    if missing_files:
+        return f"Missing model weight file(s): {', '.join(missing_files)}."
+    if missing_deps:
+        return f"Missing ML dependencies: {', '.join(missing_deps)}."
+    if models.get("errors"):
+        return "Model weights failed to load. Check Python ML service logs."
+    return "ML models are not ready."
 
 
 def _health_response():
@@ -29,6 +51,7 @@ def _health_response():
         "status": "ok" if models["ready"] else "degraded",
         "service": "AgriGrade Apple ML",
         "ai_ready": models["ready"],
+        "message": _health_message(models),
         "models": models,
     }
     return JSONResponse(content=payload, status_code=200 if models["ready"] else 503)
@@ -49,23 +72,36 @@ async def analyze(
     image: UploadFile = File(...),
     produce_type: str = Form(...),
 ):
-    if image.content_type not in ALLOWED_TYPES:
+    content_type = (image.content_type or "").strip().lower()
+    if content_type not in ALLOWED_TYPES:
         raise HTTPException(
             status_code=415,
             detail="Unsupported image format. Use JPG, PNG, or WEBP.",
         )
 
+    cleaned_produce = produce_type.strip()
+    if not cleaned_produce:
+        raise HTTPException(status_code=400, detail="Produce type is required.")
+
     contents = await image.read()
     if not contents:
-        raise HTTPException(status_code=400, detail="Empty image file.")
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
 
     if len(contents) > MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Image exceeds 10 MB.")
+        raise HTTPException(status_code=413, detail="Image exceeds the 10 MB size limit.")
 
     try:
-        result = analyze_image(contents, produce_type)
+        result = analyze_image(contents, cleaned_produce)
+    except InvalidImageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ProduceDetectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        logger.exception("Unhandled error during ML image analysis")
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred while analyzing the image.",
+        ) from exc
 
     if not result.get("success"):
         error = result.get("error")
@@ -73,6 +109,11 @@ async def analyze(
             raise HTTPException(status_code=503, detail=result["message"])
         if error == "UNSUPPORTED_PRODUCE":
             raise HTTPException(status_code=422, detail=result["message"])
-        raise HTTPException(status_code=500, detail=result.get("message", "Analysis failed."))
+        if error == "INVALID_PRODUCE":
+            raise HTTPException(status_code=400, detail=result["message"])
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("message", "Analysis failed."),
+        )
 
     return result

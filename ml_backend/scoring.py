@@ -41,7 +41,7 @@ def recommendation_from_grade(grade: str) -> str:
         "C": "Processing or quick sale",
         "D": "Poor quality; avoid normal retail",
         "Reject": "Reject for normal retail",
-    }[grade]
+    }.get(grade, "Manual inspection recommended before sale")
 
 
 def calculate_quality_score(defects: List[Dict], freshness_state: str | None = None) -> int:
@@ -51,9 +51,15 @@ def calculate_quality_score(defects: List[Dict], freshness_state: str | None = N
     severe_area = 0.0
 
     for defect in defects:
-        defect_type = str(defect.get("type", "")).lower()
-        area = float(defect.get("affected_area_percent", 0.0))
-        confidence = float(defect.get("confidence", 0.0))
+        defect_type = (
+            str(defect.get("type", ""))
+            .strip()
+            .lower()
+            .replace(" ", "_")
+            .replace("-", "_")
+        )
+        area = max(0.0, float(defect.get("affected_area_percent", 0.0)))
+        confidence = max(0.0, min(1.0, float(defect.get("confidence", 0.0))))
         weight = DEFECT_WEIGHTS.get(defect_type, 0.4)
 
         score -= area * weight * max(confidence, 0.5)
@@ -63,7 +69,7 @@ def calculate_quality_score(defects: List[Dict], freshness_state: str | None = N
         elif defect_type == "rot":
             rot_area += area
 
-        if defect.get("severity") == "high":
+        if str(defect.get("severity", "")).strip().lower() == "high":
             severe_area += area
 
     # Hard business rules keep severe decay from receiving a retail-grade score.
@@ -72,9 +78,10 @@ def calculate_quality_score(defects: List[Dict], freshness_state: str | None = N
     if mold_area >= 15 or rot_area >= 30 or severe_area >= 40:
         score = min(score, 29)
 
-    if freshness_state == "decayed":
+    normalized_freshness = (freshness_state or "").strip().lower()
+    if normalized_freshness == "decayed":
         score = min(score, 29)
-    elif freshness_state == "overripe":
+    elif normalized_freshness == "overripe":
         score = min(score, 74)
 
     return max(0, min(100, round(score)))

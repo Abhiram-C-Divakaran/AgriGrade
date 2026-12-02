@@ -4,21 +4,72 @@ import multer from "multer";
 import { createServer as createViteServer } from "vite";
 import cors from "cors";
 import dotenv from "dotenv";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, HarmBlockThreshold, HarmCategory } from "@google/genai";
 
 dotenv.config();
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
+const PLACEHOLDER_KEYS = new Set([
+  "",
+  "your_gemini_api_key",
+  "your_key_here",
+  "replace_me",
+]);
+
+function readConfiguredGeminiKey(): string | null {
+  const raw = process.env.GEMINI_API_KEY?.trim() || "";
+  if (PLACEHOLDER_KEYS.has(raw.toLowerCase())) {
+    return null;
+  }
+  return raw;
+}
+
+const GEMINI_API_KEY = readConfiguredGeminiKey();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 const ANALYSIS_PROVIDER = (process.env.ANALYSIS_PROVIDER || "gemini").trim().toLowerCase();
 const ML_API_URL = (process.env.ML_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const GEMINI_TIMEOUT_MS = 45_000;
+const ML_HEALTH_TIMEOUT_MS = 5_000;
+const ML_ANALYZE_TIMEOUT_MS = 60_000;
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: {
+    fileSize: MAX_UPLOAD_BYTES,
+    files: 1,
+  },
 });
 
-const VALID_GRADES = new Set(["A", "B", "C", "D", "Reject"]);
+const VALID_MIME_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
+const ALLOWED_PRODUCE_TYPES = new Set([
+  "apple",
+  "banana",
+  "mango",
+  "tomato",
+  "orange",
+  "potato",
+  "onion",
+  "guava",
+  "pomegranate",
+  "capsicum",
+  "other",
+]);
+
+const GRADE_MAP: Record<string, AnalysisResult["grade"]> = {
+  a: "A",
+  "grade a": "A",
+  b: "B",
+  "grade b": "B",
+  c: "C",
+  "grade c": "C",
+  d: "D",
+  "grade d": "D",
+  reject: "Reject",
+  rejected: "Reject",
+};
+
 const VALID_SEVERITIES = new Set(["low", "medium", "high"]);
 const RIPENESS_MAP: Record<string, string> = {
   unripe: "Unripe",
@@ -27,6 +78,7 @@ const RIPENESS_MAP: Record<string, string> = {
   ripe: "Ripe",
   overripe: "Overripe",
   decayed: "Decayed",
+  rotten: "Decayed",
   fresh: "Fresh",
 };
 
@@ -40,9 +92,16 @@ type DefectResult = {
   bbox?: [number, number, number, number];
 };
 
+type ModelVersionInfo = {
+  freshness?: string;
+  defects?: string;
+};
+
 type AnalysisResult = {
   success: true;
   ai_available: true;
+  provider: "gemini" | "ml";
+  model: string;
   produce: string;
   quality_score: number;
   grade: "A" | "B" | "C" | "D" | "Reject";
@@ -55,10 +114,64 @@ type AnalysisResult = {
   recommendation: string;
   model_confidence: number;
   explanation: string;
+  model_version?: ModelVersionInfo;
 };
+
+class ServiceError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function sendError(res: express.Response, status: number, code: string, message: string) {
+  return res.status(status).json({
+    success: false,
+    error: code,
+    message,
+    details: message,
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasValidImageSignature(buffer: Buffer): boolean {
+  if (buffer.length < 12) return false;
+
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return true;
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return true;
+  }
+
+  // WEBP: "RIFF" .... "WEBP"
+  if (
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function requireString(value: unknown, field: string): string {
@@ -92,16 +205,22 @@ function normalizeRipenessStage(value: unknown): string {
   return normalized;
 }
 
-function validateModelResult(raw: unknown): AnalysisResult {
+function validateModelResult(
+  raw: unknown,
+  meta: { provider: "gemini" | "ml"; model: string; fallbackProduce: string },
+): AnalysisResult {
   if (!isRecord(raw)) {
     throw new Error("Invalid model response: expected a JSON object.");
   }
 
-  const produce = requireString(raw.produce, "produce");
+  const produce =
+    typeof raw.produce === "string" && raw.produce.trim()
+      ? raw.produce.trim()
+      : meta.fallbackProduce;
   let qualityScore = Math.round(requireNumber(raw.quality_score, "quality_score", 0, 100));
 
-  const rawGrade = requireString(raw.grade, "grade");
-  if (!VALID_GRADES.has(rawGrade)) {
+  const rawGrade = requireString(raw.grade, "grade").toLowerCase();
+  if (!GRADE_MAP[rawGrade]) {
     throw new Error("Invalid model response: grade is not recognized.");
   }
 
@@ -123,7 +242,7 @@ function validateModelResult(raw: unknown): AnalysisResult {
 
     const type = requireString(item.type, `defects[${index}].type`);
     const confidence = requireNumber(item.confidence, `defects[${index}].confidence`, 0, 1);
-    const severity = requireString(item.severity, `defects[${index}].severity`);
+    const severity = requireString(item.severity, `defects[${index}].severity`).toLowerCase();
 
     if (!VALID_SEVERITIES.has(severity)) {
       throw new Error(`Invalid model response: defects[${index}].severity is not recognized.`);
@@ -142,9 +261,12 @@ function validateModelResult(raw: unknown): AnalysisResult {
         throw new Error(`Invalid model response: defects[${index}].bbox must contain four coordinates.`);
       }
 
-      const coordinates = item.bbox.map((value, coordinateIndex) =>
-        requireNumber(value, `defects[${index}].bbox[${coordinateIndex}]`, 0, 1000),
-      );
+      const coordinates = item.bbox.map((value, coordinateIndex) => {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new Error(`Invalid model response: defects[${index}].bbox[${coordinateIndex}] must be numeric.`);
+        }
+        return Math.max(0, Math.min(1000, value));
+      });
       bbox = coordinates as [number, number, number, number];
     }
 
@@ -183,9 +305,23 @@ function validateModelResult(raw: unknown): AnalysisResult {
     qualityScore = Math.min(qualityScore, 54);
   }
 
+  let modelVersion: ModelVersionInfo | undefined;
+  if (isRecord(raw.model_version)) {
+    const freshness = typeof raw.model_version.freshness === "string" ? raw.model_version.freshness : undefined;
+    const defectVer = typeof raw.model_version.defects === "string" ? raw.model_version.defects : undefined;
+    if (freshness || defectVer) {
+      modelVersion = {
+        ...(freshness ? { freshness } : {}),
+        ...(defectVer ? { defects: defectVer } : {}),
+      };
+    }
+  }
+
   return {
     success: true,
     ai_available: true,
+    provider: meta.provider,
+    model: meta.model,
     produce,
     quality_score: qualityScore,
     grade: gradeFromScore(qualityScore),
@@ -198,46 +334,217 @@ function validateModelResult(raw: unknown): AnalysisResult {
     recommendation,
     model_confidence: modelConfidence,
     explanation,
+    ...(modelVersion ? { model_version: modelVersion } : {}),
   };
 }
 
-async function getMlHealth(): Promise<{ ready: boolean; details: unknown }> {
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: string; code?: string; message?: string };
+  return (
+    err.name === "TimeoutError" ||
+    err.name === "AbortError" ||
+    err.code === "ETIMEDOUT" ||
+    Boolean(err.message && err.message.toLowerCase().includes("timed out"))
+  );
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new ServiceError(504, "ANALYSIS_TIMEOUT", timeoutMessage));
+    }, timeoutMs);
+
+    promise
+      .then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch((error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+  });
+}
+
+function parseJsonResponseText(responseText: string): unknown {
+  const cleaned = responseText.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error("Malformed JSON");
+  }
+}
+
+function mapGeminiError(error: unknown): ServiceError {
+  if (error instanceof ServiceError) {
+    return error;
+  }
+
+  if (isTimeoutError(error)) {
+    return new ServiceError(
+      504,
+      "ANALYSIS_TIMEOUT",
+      "Gemini analysis timed out. Please retry with a clearer or smaller image.",
+    );
+  }
+
+  const errObj = (error && typeof error === "object" ? error : {}) as {
+    status?: number;
+    code?: string | number;
+    message?: string;
+  };
+  const msg = String(errObj.message || "").toLowerCase();
+  const status = typeof errObj.status === "number" ? errObj.status : 0;
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes("api_key_invalid") ||
+    msg.includes("api key not valid") ||
+    msg.includes("permission_denied") ||
+    msg.includes("unauthenticated")
+  ) {
+    return new ServiceError(
+      503,
+      "AI_AUTH_ERROR",
+      "Gemini API authentication failed. Please check GEMINI_API_KEY in the server configuration.",
+    );
+  }
+
+  if (
+    status === 429 ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("quota") ||
+    msg.includes("rate limit")
+  ) {
+    return new ServiceError(
+      429,
+      "RATE_LIMITED",
+      "Gemini API rate limit or quota was exceeded. Please wait a moment and try again.",
+    );
+  }
+
+  if (
+    msg.includes("fetch failed") ||
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("network")
+  ) {
+    return new ServiceError(
+      503,
+      "AI_SERVICE_UNAVAILABLE",
+      "Unable to reach the Gemini API service. Check server internet connectivity and try again.",
+    );
+  }
+
+  return new ServiceError(
+    500,
+    "ANALYSIS_ERROR",
+    "The grading service encountered an unexpected error while analyzing this image. Please try again.",
+  );
+}
+
+type MlHealthCheck = {
+  ready: boolean;
+  reachable: boolean;
+  code: "READY" | "ML_SERVICE_UNAVAILABLE" | "ML_MODELS_MISSING";
+  message: string;
+  details: unknown;
+};
+
+async function getMlHealth(): Promise<MlHealthCheck> {
   try {
     const response = await fetch(`${ML_API_URL}/health`, {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(ML_HEALTH_TIMEOUT_MS),
     });
     const text = await response.text();
-    let details: unknown = text;
+    let details: unknown = null;
     try {
       details = JSON.parse(text);
     } catch {
-      // Preserve non-JSON upstream response for diagnostics.
+      return {
+        ready: false,
+        reachable: true,
+        code: "ML_SERVICE_UNAVAILABLE",
+        message: "Python ML service returned an invalid health response.",
+        details: null,
+      };
     }
 
     const ready = response.ok && isRecord(details) && details.ai_ready === true;
-    return { ready, details };
-  } catch (error: any) {
+    if (ready) {
+      return {
+        ready: true,
+        reachable: true,
+        code: "READY",
+        message: "Trained Apple ML service is ready.",
+        details,
+      };
+    }
+
+    const upstreamMessage =
+      isRecord(details) && typeof details.message === "string" && details.message.trim()
+        ? details.message.trim()
+        : "ML model weights are not installed or failed to load.";
+
     return {
       ready: false,
-      details: error?.message || "Unable to reach the ML service.",
+      reachable: true,
+      code: "ML_MODELS_MISSING",
+      message: upstreamMessage,
+      details,
+    };
+  } catch (error: unknown) {
+    return {
+      ready: false,
+      reachable: false,
+      code: "ML_SERVICE_UNAVAILABLE",
+      message: isTimeoutError(error)
+        ? "Python ML service health check timed out."
+        : "Python ML service is unreachable. Start the FastAPI server on the configured ML_API_URL.",
+      details: null,
     };
   }
 }
 
 async function analyzeWithMl(file: Express.Multer.File, produceType: string): Promise<AnalysisResult> {
   const formData = new FormData();
+  const normalizedMime = file.mimetype.toLowerCase() === "image/jpg" ? "image/jpeg" : file.mimetype.toLowerCase();
   formData.append(
     "image",
-    new Blob([new Uint8Array(file.buffer)], { type: file.mimetype }),
-    file.originalname || "produce-image",
+    new Blob([new Uint8Array(file.buffer)], { type: normalizedMime }),
+    file.originalname || "produce-image.jpg",
   );
   formData.append("produce_type", produceType);
 
-  const response = await fetch(`${ML_API_URL}/api/analyze`, {
-    method: "POST",
-    body: formData,
-    signal: AbortSignal.timeout(120000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${ML_API_URL}/api/analyze`, {
+      method: "POST",
+      body: formData,
+      signal: AbortSignal.timeout(ML_ANALYZE_TIMEOUT_MS),
+    });
+  } catch (error: unknown) {
+    if (isTimeoutError(error)) {
+      throw new ServiceError(
+        504,
+        "ANALYSIS_TIMEOUT",
+        "The Python ML service timed out while analyzing this image. Please try again.",
+      );
+    }
+    throw new ServiceError(
+      503,
+      "ML_SERVICE_UNAVAILABLE",
+      "The Python ML service is unavailable. Make sure the FastAPI service is running and try again.",
+    );
+  }
 
   const text = await response.text();
   let parsed: unknown;
@@ -245,18 +552,68 @@ async function analyzeWithMl(file: Express.Multer.File, produceType: string): Pr
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new Error(`ML service returned non-JSON data (HTTP ${response.status}).`);
+    throw new ServiceError(
+      502,
+      "INVALID_AI_RESPONSE",
+      "The Python ML service returned an invalid response. Please try again.",
+    );
   }
 
   if (!response.ok) {
-    let detail = `ML analysis failed with HTTP ${response.status}.`;
-    if (isRecord(parsed) && typeof parsed.detail === "string") {
-      detail = parsed.detail;
+    const upstreamDetail =
+      isRecord(parsed) && typeof parsed.detail === "string" && parsed.detail.trim()
+        ? parsed.detail.trim()
+        : null;
+
+    if (response.status === 400) {
+      throw new ServiceError(400, "INVALID_IMAGE", upstreamDetail || "The uploaded image could not be processed.");
     }
-    throw new Error(detail);
+    if (response.status === 413) {
+      throw new ServiceError(413, "IMAGE_TOO_LARGE", upstreamDetail || "Image exceeds the 10 MB size limit.");
+    }
+    if (response.status === 415) {
+      throw new ServiceError(
+        415,
+        "UNSUPPORTED_FORMAT",
+        upstreamDetail || "Unsupported image format. Use JPG, PNG, or WEBP.",
+      );
+    }
+    if (response.status === 422) {
+      throw new ServiceError(
+        422,
+        "UNPROCESSABLE_REQUEST",
+        upstreamDetail || "The ML pipeline could not process this produce image.",
+      );
+    }
+    if (response.status === 503) {
+      throw new ServiceError(
+        503,
+        "ML_MODELS_MISSING",
+        upstreamDetail || "ML model weights are missing or not loaded.",
+      );
+    }
+
+    throw new ServiceError(
+      502,
+      "ML_ANALYSIS_FAILED",
+      "The Python ML service encountered an error while analyzing this image.",
+    );
   }
 
-  return validateModelResult(parsed);
+  try {
+    return validateModelResult(parsed, {
+      provider: "ml",
+      model: "EfficientNet-B0 + YOLO11",
+      fallbackProduce: produceType,
+    });
+  } catch (validationError: unknown) {
+    console.error("Invalid ML response shape:", validationError);
+    throw new ServiceError(
+      502,
+      "INVALID_AI_RESPONSE",
+      "The Python ML service returned an incomplete or invalid grading payload.",
+    );
+  }
 }
 
 async function startServer() {
@@ -265,6 +622,7 @@ async function startServer() {
 
   app.use(cors());
   app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
 
   app.get("/api/health", async (_req, res) => {
     if (ANALYSIS_PROVIDER === "ml") {
@@ -273,10 +631,10 @@ async function startServer() {
         status: ml.ready ? "ok" : "degraded",
         service: "AgriGrade AI",
         provider: "ml",
+        model: "EfficientNet-B0 + YOLO11",
         ai_ready: ml.ready,
-        message: ml.ready
-          ? "Trained Apple ML service is ready."
-          : "ML service is unavailable or model weights are not installed.",
+        code: ml.code,
+        message: ml.message,
         upstream: ml.details,
       });
     }
@@ -287,6 +645,7 @@ async function startServer() {
         service: "AgriGrade AI",
         provider: ANALYSIS_PROVIDER,
         ai_ready: false,
+        code: "INVALID_ANALYSIS_PROVIDER",
         message: 'ANALYSIS_PROVIDER must be either "gemini" or "ml".',
       });
     }
@@ -296,10 +655,12 @@ async function startServer() {
       status: aiReady ? "ok" : "degraded",
       service: "AgriGrade AI",
       provider: "gemini",
+      model: GEMINI_MODEL,
       ai_ready: aiReady,
+      code: aiReady ? "READY" : "AI_NOT_CONFIGURED",
       message: aiReady
-        ? "Gemini image analysis is configured."
-        : "GEMINI_API_KEY is missing. Configure it before using image analysis.",
+        ? "Gemini image analysis is configured and ready."
+        : "GEMINI_API_KEY is missing. Add a valid key to .env and restart the server.",
     });
   });
 
@@ -309,12 +670,16 @@ async function startServer() {
       upload.single("image")(req, res, (err) => {
         if (err instanceof multer.MulterError) {
           if (err.code === "LIMIT_FILE_SIZE") {
-            return res.status(413).json({ error: "Image is too large." });
+            return sendError(res, 413, "IMAGE_TOO_LARGE", "Image is too large. Maximum file size is 10 MB.");
           }
-          return res.status(400).json({ error: err.message });
+          if (err.code === "LIMIT_UNEXPECTED_FILE" || err.code === "LIMIT_FILE_COUNT") {
+            return sendError(res, 400, "INVALID_UPLOAD", "Please upload a single image using the 'image' field.");
+          }
+          return sendError(res, 400, "UPLOAD_ERROR", "Failed to process the uploaded image file.");
         }
         if (err) {
-          return res.status(500).json({ error: err.message });
+          console.error("Upload middleware error:", err);
+          return sendError(res, 400, "UPLOAD_ERROR", "Failed to read the uploaded image file.");
         }
         next();
       });
@@ -322,45 +687,87 @@ async function startServer() {
     async (req, res) => {
       try {
         const file = req.file;
-        const produceType = String(req.body.produce_type || "produce").trim().toLowerCase();
+        const rawProduceType = typeof req.body?.produce_type === "string" ? req.body.produce_type.trim() : "";
+        const produceType = rawProduceType.toLowerCase();
 
-        if (!file) {
-          return res.status(400).json({ error: "No image provided" });
+        if (!produceType) {
+          return sendError(res, 400, "MISSING_PRODUCE_TYPE", "Please select a produce type before grading.");
         }
 
-        const validMimeTypes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
-        if (!validMimeTypes.includes(file.mimetype)) {
-          return res.status(415).json({ error: "Unsupported image format." });
+        if (!ALLOWED_PRODUCE_TYPES.has(produceType)) {
+          return sendError(
+            res,
+            400,
+            "INVALID_PRODUCE_TYPE",
+            "Unsupported produce type selected. Please choose one of the listed produce options.",
+          );
+        }
+
+        if (!file) {
+          return sendError(res, 400, "NO_IMAGE", "No image provided. Please select an image to analyze.");
+        }
+
+        if (!file.buffer || file.buffer.length === 0) {
+          return sendError(res, 400, "EMPTY_IMAGE", "The uploaded image file is empty.");
+        }
+
+        const normalizedMimeType = (file.mimetype || "").trim().toLowerCase();
+        if (!VALID_MIME_TYPES.has(normalizedMimeType)) {
+          return sendError(
+            res,
+            415,
+            "UNSUPPORTED_FORMAT",
+            "Unsupported image format. Please upload a JPG, JPEG, PNG, or WEBP image.",
+          );
+        }
+
+        if (!hasValidImageSignature(file.buffer)) {
+          return sendError(
+            res,
+            400,
+            "INVALID_IMAGE_FILE",
+            "The uploaded file does not appear to be a valid JPG, PNG, or WEBP image.",
+          );
         }
 
         if (ANALYSIS_PROVIDER === "ml") {
           try {
             const result = await analyzeWithMl(file, produceType);
             return res.json(result);
-          } catch (error: any) {
-            console.error("ML analysis error:", error);
-            return res.status(503).json({
-              error: "ML_ANALYSIS_FAILED",
-              details: error?.message || "The trained ML service could not analyze this image.",
-            });
+          } catch (error: unknown) {
+            if (error instanceof ServiceError) {
+              return sendError(res, error.status, error.code, error.message);
+            }
+            console.error("Unexpected ML analysis error:", error);
+            return sendError(
+              res,
+              503,
+              "ML_ANALYSIS_FAILED",
+              "The Python ML service could not analyze this image.",
+            );
           }
         }
 
         if (ANALYSIS_PROVIDER !== "gemini") {
-          return res.status(503).json({
-            error: "INVALID_ANALYSIS_PROVIDER",
-            details: 'ANALYSIS_PROVIDER must be either "gemini" or "ml".',
-          });
+          return sendError(
+            res,
+            503,
+            "INVALID_ANALYSIS_PROVIDER",
+            'Server configuration error: ANALYSIS_PROVIDER must be either "gemini" or "ml".',
+          );
         }
 
         if (!ai) {
-          return res.status(503).json({
-            error: "AI_NOT_CONFIGURED",
-            details: "GEMINI_API_KEY is missing. Add it to your environment and restart the server.",
-          });
+          return sendError(
+            res,
+            503,
+            "AI_NOT_CONFIGURED",
+            "GEMINI_API_KEY is missing. Add a valid key to .env and restart the server.",
+          );
         }
 
         const base64Data = file.buffer.toString("base64");
+        const geminiMimeType = normalizedMimeType === "image/jpg" ? "image/jpeg" : normalizedMimeType;
 
         const prompt = `
 Analyze this image of a ${produceType} for quality grading.
@@ -418,72 +825,95 @@ Reject = 0-29
 Make sure total_defect_area_percent reflects reality based on the image.
 `;
 
-        const response = await ai.models.generateContent({
-          model: "gemini-2.5-flash",
-          contents: [
-            {
-              role: "user",
-              parts: [
-                { text: prompt },
-                {
-                  inlineData: {
-                    data: base64Data,
-                    mimeType: file.mimetype,
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: prompt },
+                  {
+                    inlineData: {
+                      data: base64Data,
+                      mimeType: geminiMimeType,
+                    },
                   },
-                },
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: "application/json",
+              temperature: 0.1,
+              safetySettings: [
+                { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+                { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
               ],
             },
-          ],
-          config: {
-            responseMimeType: "application/json",
-            temperature: 0.1,
-            safetySettings: [
-              { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-            ],
-          },
-        });
+          }),
+          GEMINI_TIMEOUT_MS,
+          "Gemini analysis timed out. Please retry with a clearer or smaller image.",
+        );
 
         const responseText = response.text;
         if (!responseText) {
-          throw new Error("Model response was empty or blocked by safety filters.");
+          return sendError(
+            res,
+            502,
+            "INVALID_AI_RESPONSE",
+            "Gemini returned an empty response. Please retry with a clearer photo.",
+          );
         }
 
         let parsed: unknown;
         try {
-          const cleanedText = responseText.replace(/```json\n?|```/g, "").trim();
-          parsed = JSON.parse(cleanedText);
+          parsed = parseJsonResponseText(responseText);
         } catch {
           console.error("Failed to parse Gemini JSON:", responseText.substring(0, 500));
-          return res.status(502).json({
-            error: "INVALID_AI_RESPONSE",
-            details: "Gemini returned malformed JSON. Please retry the analysis.",
-          });
+          return sendError(
+            res,
+            502,
+            "INVALID_AI_RESPONSE",
+            "Gemini returned a malformed response. Please retry the analysis.",
+          );
         }
 
         let result: AnalysisResult;
         try {
-          result = validateModelResult(parsed);
-        } catch (validationError: any) {
-          console.error("Invalid Gemini response shape:", validationError.message, parsed);
-          return res.status(502).json({
-            error: "INVALID_AI_RESPONSE",
-            details: validationError.message,
+          result = validateModelResult(parsed, {
+            provider: "gemini",
+            model: GEMINI_MODEL,
+            fallbackProduce: produceType,
           });
+        } catch (validationError: unknown) {
+          console.error("Invalid Gemini response shape:", validationError);
+          return sendError(
+            res,
+            502,
+            "INVALID_AI_RESPONSE",
+            "Gemini returned an incomplete grading result. Please retry the analysis.",
+          );
         }
 
         return res.json(result);
-      } catch (error: any) {
-        console.error("Analysis error:", error);
-        return res.status(500).json({
-          error: "The AI server encountered an error while processing this image.",
-          details: error?.message || "Unknown analysis error",
+      } catch (error: unknown) {
+        const mapped = mapGeminiError(error);
+        console.error("Analysis request failed:", {
+          code: mapped.code,
+          status: mapped.status,
+          name: error instanceof Error ? error.name : typeof error,
         });
+        return sendError(res, mapped.status, mapped.code, mapped.message);
       }
     },
   );
+
+  // Return JSON 404 for unknown API routes instead of falling through to SPA HTML.
+  app.use("/api", (_req, res) => {
+    return sendError(res, 404, "NOT_FOUND", "API endpoint not found.");
+  });
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -498,6 +928,24 @@ Make sure total_defect_area_percent reflects reality based on the image.
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      console.error("Unhandled Express error:", err instanceof Error ? err.name : err);
+      if (res.headersSent) return;
+      return sendError(
+        res,
+        500,
+        "INTERNAL_SERVER_ERROR",
+        "An unexpected server error occurred. Please try again.",
+      );
+    },
+  );
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
