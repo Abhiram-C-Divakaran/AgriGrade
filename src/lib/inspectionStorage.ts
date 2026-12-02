@@ -36,15 +36,34 @@ export interface InspectionRecord {
   model_version?: InspectionModelVersion;
 }
 
+export interface DailyTrendPoint {
+  date: string;
+  label: string;
+  count: number;
+  averageScore: number | null;
+}
+
+export interface DefectFrequencyItem {
+  key: string;
+  name: string;
+  count: number;
+}
+
 export interface InspectionStats {
   totalInspected: number;
+  inspectionsToday: number;
   averageScore: number;
   gradeDistribution: Record<QualityGrade, number>;
   gradeACount: number;
+  gradeBCount: number;
+  gradeCCount: number;
+  gradeDCount: number;
   rejectionCount: number;
   rejectionRate: number;
   defectCounts: Record<string, number>;
+  topDefects: DefectFrequencyItem[];
   totalDefects: number;
+  sevenDayTrend: DailyTrendPoint[];
   recentTrend: Array<{
     date: string;
     averageScore: number;
@@ -496,8 +515,22 @@ export function clearInspections(): boolean {
   }
 }
 
+function formatShortCalendarDate(date: Date): string {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${months[date.getMonth()]} ${date.getDate()}`;
+}
+
+function formatDefectDisplayName(normalizedKey: string): string {
+  return normalizedKey
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
 export function calculateInspectionStats(
   inspections: InspectionRecord[] = getAllInspections(),
+  now: Date = new Date(),
 ): InspectionStats {
   const gradeDistribution: Record<QualityGrade, number> = {
     A: 0,
@@ -509,33 +542,81 @@ export function calculateInspectionStats(
   const defectCounts: Record<string, number> = {};
   const byDate = new Map<string, { scoreSum: number; count: number }>();
 
+  const todayStr = formatLocalDate(now);
   let scoreSum = 0;
+  let validScoreCount = 0;
   let totalDefects = 0;
+  let inspectionsToday = 0;
 
   for (const item of inspections) {
-    scoreSum += item.quality_score;
-    gradeDistribution[item.grade] += 1;
+    if (!item || typeof item !== 'object') continue;
 
-    for (const defect of item.defects) {
-      const label = defect.type.trim().toLowerCase().replace(/_/g, ' ');
-      if (label) {
-        defectCounts[label] = (defectCounts[label] || 0) + 1;
-        totalDefects += 1;
+    if (typeof item.quality_score === 'number' && Number.isFinite(item.quality_score)) {
+      scoreSum += item.quality_score;
+      validScoreCount += 1;
+    }
+
+    if (VALID_GRADES.has(item.grade)) {
+      gradeDistribution[item.grade] += 1;
+    }
+
+    if (item.date === todayStr) {
+      inspectionsToday += 1;
+    }
+
+    if (Array.isArray(item.defects)) {
+      for (const defect of item.defects) {
+        if (!defect || typeof defect.type !== 'string') continue;
+        const label = defect.type.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+        if (label) {
+          defectCounts[label] = (defectCounts[label] || 0) + 1;
+          totalDefects += 1;
+        }
       }
     }
 
-    const dayBucket = byDate.get(item.date) || { scoreSum: 0, count: 0 };
-    dayBucket.scoreSum += item.quality_score;
-    dayBucket.count += 1;
-    byDate.set(item.date, dayBucket);
+    if (typeof item.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.date)) {
+      const dayBucket = byDate.get(item.date) || { scoreSum: 0, count: 0 };
+      if (typeof item.quality_score === 'number' && Number.isFinite(item.quality_score)) {
+        dayBucket.scoreSum += item.quality_score;
+      }
+      dayBucket.count += 1;
+      byDate.set(item.date, dayBucket);
+    }
   }
 
   const totalInspected = inspections.length;
   const averageScore =
-    totalInspected > 0 ? Math.round((scoreSum / totalInspected) * 10) / 10 : 0;
+    validScoreCount > 0 ? Math.round((scoreSum / validScoreCount) * 10) / 10 : 0;
   const rejectionCount = gradeDistribution.Reject;
   const rejectionRate =
     totalInspected > 0 ? Math.round((rejectionCount / totalInspected) * 1000) / 10 : 0;
+
+  const topDefects: DefectFrequencyItem[] = Object.entries(defectCounts)
+    .map(([key, count]) => ({
+      key,
+      name: formatDefectDisplayName(key),
+      count,
+    }))
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.name.localeCompare(b.name)));
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const sevenDayTrend: DailyTrendPoint[] = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const day = new Date(startOfToday);
+    day.setDate(startOfToday.getDate() - offset);
+    const dateKey = formatLocalDate(day);
+    const bucket = byDate.get(dateKey);
+    sevenDayTrend.push({
+      date: dateKey,
+      label: formatShortCalendarDate(day),
+      count: bucket ? bucket.count : 0,
+      averageScore:
+        bucket && bucket.count > 0
+          ? Math.round((bucket.scoreSum / bucket.count) * 10) / 10
+          : null,
+    });
+  }
 
   const recentTrend = Array.from(byDate.entries())
     .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
@@ -548,13 +629,19 @@ export function calculateInspectionStats(
 
   return {
     totalInspected,
+    inspectionsToday,
     averageScore,
     gradeDistribution,
     gradeACount: gradeDistribution.A,
+    gradeBCount: gradeDistribution.B,
+    gradeCCount: gradeDistribution.C,
+    gradeDCount: gradeDistribution.D,
     rejectionCount,
     rejectionRate,
     defectCounts,
+    topDefects,
     totalDefects,
+    sevenDayTrend,
     recentTrend,
   };
 }
