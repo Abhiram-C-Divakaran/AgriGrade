@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Camera,
   Upload,
@@ -14,7 +15,13 @@ import {
   Database,
   X,
   Cpu,
+  History as HistoryIcon,
 } from 'lucide-react';
+import {
+  createInspectionFromAnalysis,
+  generateInspectionId,
+  saveInspection,
+} from '../lib/inspectionStorage';
 
 const produceOptions = [
   'Apple', 'Banana', 'Mango', 'Tomato', 'Orange',
@@ -71,7 +78,7 @@ interface ServerHealth {
   message?: string;
 }
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || '').replace(/\/$/, '');
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -120,6 +127,11 @@ export default function Grade() {
   const [loadingStepText, setLoadingStepText] = useState('Uploading image...');
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<{
+    status: 'saved' | 'error';
+    id?: string;
+    message: string;
+  } | null>(null);
 
   const [serverHealth, setServerHealth] = useState<ServerHealth>({ state: 'checking' });
 
@@ -131,6 +143,7 @@ export default function Grade() {
 
   // Submission & request lifecycle refs
   const isSubmittingRef = useRef(false);
+  const lastSavedAnalysisIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -386,8 +399,11 @@ export default function Grade() {
     setIsAnalyzing(true);
     setError(null);
     setResult(null);
+    setSaveNotice(null);
     setStep(3);
     setLoadingStepText('Uploading image...');
+
+    const analysisRunId = generateInspectionId();
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -473,6 +489,32 @@ export default function Grade() {
         throw new Error('Server returned an incomplete grading result. Please try again.');
       }
 
+      if (
+        data.ai_available !== false &&
+        data.success !== false &&
+        lastSavedAnalysisIdRef.current !== analysisRunId
+      ) {
+        const record = createInspectionFromAnalysis(data, selectedProduce, analysisRunId);
+        if (record) {
+          const saveResult = saveInspection(record);
+          if (saveResult.saved && saveResult.record) {
+            lastSavedAnalysisIdRef.current = saveResult.record.id;
+            setSaveNotice({
+              status: 'saved',
+              id: saveResult.record.id,
+              message: `Saved to inspection history (${saveResult.record.id}).`,
+            });
+          } else if (!saveResult.duplicate) {
+            setSaveNotice({
+              status: 'error',
+              message:
+                saveResult.error ||
+                'Grading succeeded, but the result could not be saved to browser storage.',
+            });
+          }
+        }
+      }
+
       setResult(data);
       setStep(4);
       checkHealth();
@@ -515,11 +557,13 @@ export default function Grade() {
   const resetProcess = () => {
     stopCamera();
     abortControllerRef.current?.abort();
+    lastSavedAnalysisIdRef.current = null;
     setStep(1);
     setSelectedProduce('');
     setImage(null);
     setFileToUpload(null);
     setResult(null);
+    setSaveNotice(null);
     setError(null);
   };
 
@@ -983,6 +1027,33 @@ export default function Grade() {
             </div>
           ) : (
             <>
+              {saveNotice && (
+                <div
+                  className={`p-3.5 rounded-xl mb-6 flex flex-wrap items-center justify-between gap-3 border text-sm print:hidden ${
+                    saveNotice.status === 'saved'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    {saveNotice.status === 'saved' ? (
+                      <CheckCircle className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                    )}
+                    <span className="font-medium">{saveNotice.message}</span>
+                  </div>
+                  {saveNotice.status === 'saved' && (
+                    <Link
+                      to="/history"
+                      className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 font-semibold underline-offset-2 hover:underline"
+                    >
+                      <HistoryIcon className="w-4 h-4" /> View History
+                    </Link>
+                  )}
+                </div>
+              )}
+
               {hasSevereDefects && (
                 <div className="bg-red-50 border-l-4 border-red-500 p-4 mb-6 rounded-r-lg shadow-sm flex items-start gap-3 text-red-800">
                   <AlertTriangle className="w-6 h-6 flex-shrink-0 text-red-500" />
