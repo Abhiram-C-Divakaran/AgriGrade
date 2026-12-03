@@ -25,9 +25,24 @@ function readConfiguredGeminiKey(): string | null {
 
 const GEMINI_API_KEY = readConfiguredGeminiKey();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
-const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
+const GEMINI_API_BASE_URL = (process.env.GEMINI_API_BASE_URL || "").trim();
+const ai = GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      ...(GEMINI_API_BASE_URL ? { httpOptions: { baseUrl: GEMINI_API_BASE_URL } } : {}),
+    })
+  : null;
 const ANALYSIS_PROVIDER = (process.env.ANALYSIS_PROVIDER || "gemini").trim().toLowerCase();
 const ML_API_URL = (process.env.ML_API_URL || "http://localhost:8000").replace(/\/$/, "");
+const ML_FALLBACK_TO_GEMINI =
+  (process.env.ML_FALLBACK_TO_GEMINI || "false").trim().toLowerCase() === "true";
+
+const ML_FALLBACK_ELIGIBLE_CODES = new Set([
+  "ML_SERVICE_UNAVAILABLE",
+  "ML_MODELS_MISSING",
+  "UNSUPPORTED_PRODUCE",
+  "ANALYSIS_TIMEOUT",
+]);
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const GEMINI_TIMEOUT_MS = 45_000;
@@ -115,6 +130,8 @@ type AnalysisResult = {
   model_confidence: number;
   explanation: string;
   model_version?: ModelVersionInfo;
+  fallback_used?: boolean;
+  fallback_reason?: string;
 };
 
 class ServiceError extends Error {
@@ -660,6 +677,147 @@ async function analyzeWithMl(file: Express.Multer.File, produceType: string): Pr
   }
 }
 
+async function analyzeWithGemini(
+  file: Express.Multer.File,
+  produceType: string,
+  normalizedMimeType: string,
+): Promise<AnalysisResult> {
+  if (!ai) {
+    throw new ServiceError(
+      503,
+      "AI_NOT_CONFIGURED",
+      "GEMINI_API_KEY is missing. Add a valid key to .env and restart the server.",
+    );
+  }
+
+  const base64Data = file.buffer.toString("base64");
+  const geminiMimeType = normalizedMimeType === "image/jpg" ? "image/jpeg" : normalizedMimeType;
+
+  const prompt = `
+Analyze this image of a ${produceType} for quality grading.
+Focus strictly on identifying defects like rot, mold, bruises, dark spots, cuts, cracks, skin discoloration, pest damage, deformation, and ripeness.
+CRITICAL INSTRUCTION: If you see rot, mold, or severe decay, the quality score MUST be low (e.g., < 50) and the grade MUST be D or Reject. A rotten apple should NEVER get an A or B score. Penalize heavily for structural breakdown.
+Do NOT classify every tiny dark region as a bruise, but DO penalize actual rot heavily.
+
+Return a structured JSON output exactly matching the following schema.
+Do NOT output any markdown blocks or backticks, just the raw JSON.
+
+{
+  "success": true,
+  "ai_available": true,
+  "produce": "string",
+  "quality_score": number (0-100),
+  "grade": "string" (A, B, C, D, or Reject),
+  "ripeness": {
+    "stage": "string" (Unripe, Nearly Ripe, Ripe, Overripe, Decayed),
+    "confidence": number (0.0 to 1.0)
+  },
+  "defects": [
+    {
+      "type": "string" (e.g., rot, mold, bruise, dark spot, cut, crack, discoloration, pest damage),
+      "confidence": number (0.0 to 1.0),
+      "severity": "string" (low, medium, high),
+      "affected_area_percent": number,
+      "bbox": [x1, y1, x2, y2] (coordinates out of 1000 for width/height relative percentages, or estimate)
+    }
+  ],
+  "total_defect_area_percent": number,
+  "recommendation": "string",
+  "model_confidence": number (0.0 to 1.0),
+  "explanation": "string"
+}
+
+Scoring guide:
+Start at 100.
+Minor cosmetic spot: -1 to -3
+Minor bruise: -3 to -8
+Moderate bruising: -8 to -15
+Discoloration: -5 to -15
+Crack/cut: -5 to -20
+Pest damage: -10 to -25
+Rot: -20 to -60
+Mold: -25 to -70
+If extensive rot/mold is detected, cap score at <= 29.
+
+Grades:
+A = 90-100
+B = 75-89
+C = 55-74
+D = 30-54
+Reject = 0-29
+
+Make sure total_defect_area_percent reflects reality based on the image.
+`;
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                data: base64Data,
+                mimeType: geminiMimeType,
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.1,
+        safetySettings: [
+          { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+        ],
+      },
+    }),
+    GEMINI_TIMEOUT_MS,
+    "Gemini analysis timed out. Please retry with a clearer or smaller image.",
+  );
+
+  const responseText = response.text;
+  if (!responseText) {
+    throw new ServiceError(
+      502,
+      "INVALID_AI_RESPONSE",
+      "Gemini returned an empty response. Please retry with a clearer photo.",
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseJsonResponseText(responseText);
+  } catch {
+    console.error("Failed to parse Gemini JSON:", responseText.substring(0, 500));
+    throw new ServiceError(
+      502,
+      "INVALID_AI_RESPONSE",
+      "Gemini returned a malformed response. Please retry the analysis.",
+    );
+  }
+
+  try {
+    return validateModelResult(parsed, {
+      provider: "gemini",
+      model: GEMINI_MODEL,
+      fallbackProduce: produceType,
+    });
+  } catch (validationError: unknown) {
+    console.error("Invalid Gemini response shape:", validationError);
+    throw new ServiceError(
+      502,
+      "INVALID_AI_RESPONSE",
+      "Gemini returned an incomplete grading result. Please retry the analysis.",
+    );
+  }
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
@@ -671,15 +829,24 @@ async function startServer() {
   app.get("/api/health", async (_req, res) => {
     if (ANALYSIS_PROVIDER === "ml") {
       const ml = await getMlHealth();
-      return res.status(ml.ready ? 200 : 503).json({
+      const fallbackAvailable = Boolean(ML_FALLBACK_TO_GEMINI && ai);
+      const effectiveReady = ml.ready || fallbackAvailable;
+      return res.status(effectiveReady ? 200 : 503).json({
         status: ml.ready ? "ok" : "degraded",
         service: "AgriGrade AI",
         provider: "ml",
         model: "EfficientNet-B0 + YOLO11",
-        ai_ready: ml.ready,
-        supported_produce: ml.supportedProduce,
-        code: ml.code,
-        message: ml.message,
+        ml_ready: ml.ready,
+        ai_ready: effectiveReady,
+        fallback_provider: "gemini",
+        fallback_enabled: ML_FALLBACK_TO_GEMINI,
+        fallback_available: fallbackAvailable,
+        supported_produce: fallbackAvailable ? Array.from(ALLOWED_PRODUCE_TYPES) : ml.supportedProduce,
+        code: ml.ready ? "READY" : fallbackAvailable ? "ML_FALLBACK_GEMINI_ACTIVE" : ml.code,
+        message:
+          !ml.ready && fallbackAvailable
+            ? `${ml.message} Gemini Vision fallback is active.`
+            : ml.message,
         upstream: ml.details,
       });
     }
@@ -781,16 +948,31 @@ async function startServer() {
             const result = await analyzeWithMl(file, produceType);
             return res.json(result);
           } catch (error: unknown) {
-            if (error instanceof ServiceError) {
-              return sendError(res, error.status, error.code, error.message);
+            const mlError =
+              error instanceof ServiceError
+                ? error
+                : new ServiceError(
+                    503,
+                    "ML_ANALYSIS_FAILED",
+                    "The Python ML service could not analyze this image.",
+                  );
+
+            if (ML_FALLBACK_TO_GEMINI && ai && ML_FALLBACK_ELIGIBLE_CODES.has(mlError.code)) {
+              console.warn(
+                `ML analysis unavailable (${mlError.code}); falling back to Gemini Vision.`,
+              );
+              const fallbackResult = await analyzeWithGemini(file, produceType, normalizedMimeType);
+              return res.json({
+                ...fallbackResult,
+                fallback_used: true,
+                fallback_reason: mlError.message,
+              });
             }
-            console.error("Unexpected ML analysis error:", error);
-            return sendError(
-              res,
-              503,
-              "ML_ANALYSIS_FAILED",
-              "The Python ML service could not analyze this image.",
-            );
+
+            if (!(error instanceof ServiceError)) {
+              console.error("Unexpected ML analysis error:", error);
+            }
+            return sendError(res, mlError.status, mlError.code, mlError.message);
           }
         }
 
@@ -803,146 +985,7 @@ async function startServer() {
           );
         }
 
-        if (!ai) {
-          return sendError(
-            res,
-            503,
-            "AI_NOT_CONFIGURED",
-            "GEMINI_API_KEY is missing. Add a valid key to .env and restart the server.",
-          );
-        }
-
-        const base64Data = file.buffer.toString("base64");
-        const geminiMimeType = normalizedMimeType === "image/jpg" ? "image/jpeg" : normalizedMimeType;
-
-        const prompt = `
-Analyze this image of a ${produceType} for quality grading.
-Focus strictly on identifying defects like rot, mold, bruises, dark spots, cuts, cracks, skin discoloration, pest damage, deformation, and ripeness.
-CRITICAL INSTRUCTION: If you see rot, mold, or severe decay, the quality score MUST be low (e.g., < 50) and the grade MUST be D or Reject. A rotten apple should NEVER get an A or B score. Penalize heavily for structural breakdown.
-Do NOT classify every tiny dark region as a bruise, but DO penalize actual rot heavily.
-
-Return a structured JSON output exactly matching the following schema.
-Do NOT output any markdown blocks or backticks, just the raw JSON.
-
-{
-  "success": true,
-  "ai_available": true,
-  "produce": "string",
-  "quality_score": number (0-100),
-  "grade": "string" (A, B, C, D, or Reject),
-  "ripeness": {
-    "stage": "string" (Unripe, Nearly Ripe, Ripe, Overripe, Decayed),
-    "confidence": number (0.0 to 1.0)
-  },
-  "defects": [
-    {
-      "type": "string" (e.g., rot, mold, bruise, dark spot, cut, crack, discoloration, pest damage),
-      "confidence": number (0.0 to 1.0),
-      "severity": "string" (low, medium, high),
-      "affected_area_percent": number,
-      "bbox": [x1, y1, x2, y2] (coordinates out of 1000 for width/height relative percentages, or estimate)
-    }
-  ],
-  "total_defect_area_percent": number,
-  "recommendation": "string",
-  "model_confidence": number (0.0 to 1.0),
-  "explanation": "string"
-}
-
-Scoring guide:
-Start at 100.
-Minor cosmetic spot: -1 to -3
-Minor bruise: -3 to -8
-Moderate bruising: -8 to -15
-Discoloration: -5 to -15
-Crack/cut: -5 to -20
-Pest damage: -10 to -25
-Rot: -20 to -60
-Mold: -25 to -70
-If extensive rot/mold is detected, cap score at <= 29.
-
-Grades:
-A = 90-100
-B = 75-89
-C = 55-74
-D = 30-54
-Reject = 0-29
-
-Make sure total_defect_area_percent reflects reality based on the image.
-`;
-
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  { text: prompt },
-                  {
-                    inlineData: {
-                      data: base64Data,
-                      mimeType: geminiMimeType,
-                    },
-                  },
-                ],
-              },
-            ],
-            config: {
-              responseMimeType: "application/json",
-              temperature: 0.1,
-              safetySettings: [
-                { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
-                { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
-                { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
-                { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
-              ],
-            },
-          }),
-          GEMINI_TIMEOUT_MS,
-          "Gemini analysis timed out. Please retry with a clearer or smaller image.",
-        );
-
-        const responseText = response.text;
-        if (!responseText) {
-          return sendError(
-            res,
-            502,
-            "INVALID_AI_RESPONSE",
-            "Gemini returned an empty response. Please retry with a clearer photo.",
-          );
-        }
-
-        let parsed: unknown;
-        try {
-          parsed = parseJsonResponseText(responseText);
-        } catch {
-          console.error("Failed to parse Gemini JSON:", responseText.substring(0, 500));
-          return sendError(
-            res,
-            502,
-            "INVALID_AI_RESPONSE",
-            "Gemini returned a malformed response. Please retry the analysis.",
-          );
-        }
-
-        let result: AnalysisResult;
-        try {
-          result = validateModelResult(parsed, {
-            provider: "gemini",
-            model: GEMINI_MODEL,
-            fallbackProduce: produceType,
-          });
-        } catch (validationError: unknown) {
-          console.error("Invalid Gemini response shape:", validationError);
-          return sendError(
-            res,
-            502,
-            "INVALID_AI_RESPONSE",
-            "Gemini returned an incomplete grading result. Please retry the analysis.",
-          );
-        }
-
+        const result = await analyzeWithGemini(file, produceType, normalizedMimeType);
         return res.json(result);
       } catch (error: unknown) {
         const mapped = mapGeminiError(error);

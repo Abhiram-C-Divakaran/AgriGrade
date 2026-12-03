@@ -351,3 +351,122 @@ def test_express_upstream_contract_and_error_sanitization() -> None:
         finally:
             _stop_process(express_proc)
             server.shutdown()
+
+
+@requires_built_express
+def test_express_gemini_fallback_and_end_to_end_grading() -> None:
+    """Verify ML -> Gemini fallback when ML is unavailable or produce is unsupported,
+    and end-to-end grading via the real @google/genai client pointed at a local HTTP test stub."""
+    gemini_stub_port = _free_port()
+    ml_port = _free_port()
+    express_port = _free_port()
+    jpg = _make_image_bytes("JPEG")
+
+    stub_payload = {
+        "success": True,
+        "ai_available": True,
+        "produce": "apple",
+        "quality_score": 86,
+        "grade": "B",
+        "ripeness": {"stage": "Ripe", "confidence": 0.92},
+        "defects": [
+            {
+                "type": "bruise",
+                "confidence": 0.85,
+                "severity": "low",
+                "affected_area_percent": 2.4,
+                "bbox": [120, 140, 260, 280],
+            }
+        ],
+        "total_defect_area_percent": 2.4,
+        "recommendation": "Normal retail",
+        "model_confidence": 0.89,
+        "explanation": "Minor surface bruise detected on visible area.",
+    }
+
+    class LocalGeminiStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": json.dumps(stub_payload)}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    gemini_stub = HTTPServer(("127.0.0.1", gemini_stub_port), LocalGeminiStubHandler)
+    gemini_thread = threading.Thread(target=gemini_stub.serve_forever, daemon=True)
+    gemini_thread.start()
+
+    with httpx.Client(trust_env=False, timeout=15.0) as client:
+        express_proc = _start_express(
+            express_port,
+            {
+                "ANALYSIS_PROVIDER": "ml",
+                "ML_API_URL": f"http://127.0.0.1:{ml_port}",
+                "ML_FALLBACK_TO_GEMINI": "true",
+                "GEMINI_API_KEY": "test-local-stub-key",
+                "GEMINI_API_BASE_URL": f"http://127.0.0.1:{gemini_stub_port}",
+            },
+            client,
+        )
+        uv_proc: subprocess.Popen | None = None
+        try:
+            base = f"http://127.0.0.1:{express_port}"
+
+            # 1. ML stopped, fallback enabled -> /api/health reports 200 with ML_FALLBACK_GEMINI_ACTIVE
+            h = client.get(f"{base}/api/health")
+            assert h.status_code == 200
+            hbody = h.json()
+            assert hbody["provider"] == "ml"
+            assert hbody["ml_ready"] is False
+            assert hbody["fallback_available"] is True
+            assert hbody["ai_ready"] is True
+            assert hbody["code"] == "ML_FALLBACK_GEMINI_ACTIVE"
+
+            # 2. ML stopped -> POST /api/analyze falls back honestly to Gemini (provider="gemini", fallback_used=True)
+            r_down = client.post(
+                f"{base}/api/analyze",
+                files={"image": ("apple.jpg", jpg, "image/jpeg")},
+                data={"produce_type": "apple"},
+            )
+            assert r_down.status_code == 200
+            b_down = r_down.json()
+            assert b_down["provider"] == "gemini"
+            assert b_down["fallback_used"] is True
+            assert "unavailable" in b_down["fallback_reason"].lower()
+            assert b_down["quality_score"] == 86
+            assert b_down["grade"] == "B"
+
+            # 3. Start live FastAPI (missing weights) -> non-Apple produce ("mango") also falls back cleanly
+            uv_proc = _start_uvicorn(ml_port, client)
+            stub_payload["produce"] = "mango"
+            r_mango = client.post(
+                f"{base}/api/analyze",
+                files={"image": ("mango.jpg", jpg, "image/jpeg")},
+                data={"produce_type": "mango"},
+            )
+            assert r_mango.status_code == 200
+            b_mango = r_mango.json()
+            assert b_mango["provider"] == "gemini"
+            assert b_mango["fallback_used"] is True
+            assert "apple only" in b_mango["fallback_reason"].lower()
+            assert b_mango["produce"] == "mango"
+        finally:
+            _stop_process(uv_proc)
+            _stop_process(express_proc)
+            gemini_stub.shutdown()
+

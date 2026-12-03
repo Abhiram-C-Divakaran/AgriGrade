@@ -14,13 +14,15 @@ data/raw/apple_freshness/
 └── decayed/
 ```
 
-Then run:
+Then validate and prepare splits:
 
 ```bash
+python training/validate_freshness_dataset.py --mode raw
 python training/prepare_classifier_dataset.py
+python training/validate_freshness_dataset.py --mode processed
 ```
 
-The script removes exact/visually identical duplicates, then creates train/validation/test splits before augmentation.
+The preparation script removes exact and visually identical duplicates before splitting (`70% / 15% / 15%`, seed `42`). The validation script checks class balance, corrupted images, missing splits, and cross-split SHA-256 leakage.
 
 ## Defect segmentation
 
@@ -52,7 +54,21 @@ Classes are defined in `training/apple_defects.yaml`:
 8. discoloration
 9. pest_damage
 
-Every labeled image should contain one polygon for the visible apple surface (`apple`) and polygons for every visible defect. The inference service divides defect-mask pixels by the apple-mask pixels to estimate affected surface percentage.
+Every labeled image should contain one polygon for the visible apple surface (`apple`, class `0`) and polygons for every visible defect. Each `.txt` label line follows the normalized YOLO segmentation format:
+
+```text
+<class_id> <x1> <y1> <x2> <y2> <x3> <y3> ...
+```
+
+where all `(x, y)` coordinates are normalized floats in `[0.0, 1.0]`. The inference service divides the non-overlapping union of defect-mask pixels inside the apple mask by the apple-mask pixels to estimate affected surface percentage.
+
+Validate the prepared YOLO segmentation dataset before training:
+
+```bash
+python training/validate_defects_dataset.py
+# Or require a non-empty held-out test split:
+python training/validate_defects_dataset.py --require-test
+```
 
 ## Dataset rules
 

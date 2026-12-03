@@ -51,6 +51,8 @@ jobs:
             ml_backend/analyzer.py \
             ml_backend/scoring.py \
             training/prepare_classifier_dataset.py \
+            training/validate_freshness_dataset.py \
+            training/validate_defects_dataset.py \
             training/train_freshness.py \
             training/evaluate_freshness.py \
             training/train_defects.py \

@@ -68,6 +68,8 @@ interface AnalysisResult {
   recommendation?: string;
   model_confidence?: number;
   explanation?: string;
+  fallback_used?: boolean;
+  fallback_reason?: string;
 }
 
 interface ServerHealth {
@@ -77,6 +79,7 @@ interface ServerHealth {
   code?: string;
   message?: string;
   supportedProduce?: string[];
+  fallbackAvailable?: boolean;
 }
 
 const API_BASE_URL = (import.meta.env?.VITE_API_URL || '').replace(/\/$/, '');
@@ -185,6 +188,7 @@ export default function Grade() {
       const supportedProduce = Array.isArray(payload?.supported_produce)
         ? payload.supported_produce.filter((item): item is string => typeof item === 'string')
         : undefined;
+      const fallbackAvailable = payload?.fallback_available === true;
 
       if (res.ok && payload?.ai_ready === true) {
         setServerHealth({
@@ -194,6 +198,7 @@ export default function Grade() {
           code,
           message,
           supportedProduce,
+          fallbackAvailable,
         });
       } else {
         setServerHealth({
@@ -202,6 +207,7 @@ export default function Grade() {
           model,
           code,
           supportedProduce,
+          fallbackAvailable,
           message:
             message ||
             'The backend server is running, but the configured analysis provider is not ready.',
@@ -672,9 +678,11 @@ export default function Grade() {
 
   const healthBadgeText =
     serverHealth.state === 'online'
-      ? serverHealth.provider === 'ml'
-        ? 'AI Ready: ML Pipeline'
-        : 'AI Ready: Gemini'
+      ? serverHealth.code === 'ML_FALLBACK_GEMINI_ACTIVE'
+        ? 'Fallback Active: Gemini'
+        : serverHealth.provider === 'ml'
+          ? 'AI Ready: ML Pipeline'
+          : 'AI Ready: Gemini'
       : serverHealth.state === 'degraded'
         ? serverHealth.provider === 'ml'
           ? 'ML Pipeline Not Ready'
@@ -685,7 +693,7 @@ export default function Grade() {
           ? 'Backend Offline'
           : 'Checking Server...';
 
-  const isMlProvider = serverHealth.provider === 'ml';
+  const isMlProvider = serverHealth.provider === 'ml' && !serverHealth.fallbackAvailable;
   const supportedMlProduce = new Set(
     (serverHealth.supportedProduce || ['apple']).map((item) => item.toLowerCase()),
   );
@@ -1092,6 +1100,19 @@ export default function Grade() {
                       <HistoryIcon className="w-4 h-4" /> View History
                     </Link>
                   )}
+                </div>
+              )}
+
+              {result.fallback_used && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 p-3.5 rounded-xl mb-6 flex items-start gap-2.5 text-sm">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 text-amber-600 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">Gemini fallback used:</span>{' '}
+                    <span>
+                      {result.fallback_reason ||
+                        'Primary Apple ML pipeline was unavailable for this request.'}
+                    </span>
+                  </div>
                 </div>
               )}
 

@@ -86,6 +86,11 @@ def validate_segmentation_labels(label_dir: Path, valid_class_ids: set[int]) -> 
                     f"Invalid segmentation polygon at {label_file}:{line_num}: "
                     f"expected >= 6 even coordinate values, got {len(coords)}."
                 )
+            if any(c < 0.0 or c > 1.0 for c in coords):
+                raise ValueError(
+                    f"Unnormalized segmentation coordinates at {label_file}:{line_num}: "
+                    "expected all polygon coordinates in [0.0, 1.0]."
+                )
 
     return len(label_files)
 

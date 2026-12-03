@@ -371,7 +371,8 @@ def classify_freshness(image: Image.Image) -> Dict[str, Any]:
     if not freshness_classes:
         raise InvalidInferenceOutputError("Freshness model has no configured class labels.")
 
-    x = freshness_transform(image).unsqueeze(0).to(DEVICE)
+    rgb_image = image.convert("RGB") if image.mode != "RGB" else image
+    x = freshness_transform(rgb_image).unsqueeze(0).to(DEVICE)
     with torch.no_grad():
         logits = freshness_model(x)
         if not torch.isfinite(logits).all():
@@ -420,7 +421,8 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
     if defect_model is None:
         raise RuntimeError("Defect segmentation model is not loaded.")
 
-    image_array = np.array(image)
+    rgb_image = image.convert("RGB") if image.mode != "RGB" else image
+    image_array = np.array(rgb_image)
     height, width = image_array.shape[:2]
     if height <= 0 or width <= 0:
         raise InvalidImageError("Uploaded image has invalid dimensions.")

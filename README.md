@@ -92,14 +92,32 @@ PORT="3000"
 VITE_API_URL=""
 ```
 
-### Option B: Custom Python Apple ML Provider (Apple Only)
+### Option B: Custom Python Apple ML Provider (Apple Only, with Optional Gemini Fallback)
 
 ```env
 ANALYSIS_PROVIDER="ml"
 ML_API_URL="http://localhost:8000"
+ML_FALLBACK_TO_GEMINI="false"
+# Optional: set ML_FALLBACK_TO_GEMINI="true" and provide GEMINI_API_KEY to fall back
+# transparently to Gemini Vision when ML is unavailable, missing weights, or asked for non-Apple produce.
+GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 PORT="3000"
 VITE_API_URL=""
 ```
+
+### Environment Variables Reference
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ANALYSIS_PROVIDER` | `gemini` | Active backend provider: `gemini` or `ml` |
+| `GEMINI_API_KEY` | *(unset)* | Required for Gemini provider or when `ML_FALLBACK_TO_GEMINI="true"` |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Optional Gemini vision model override |
+| `ML_API_URL` | `http://localhost:8000` | Base URL of the Python FastAPI ML service |
+| `ML_FALLBACK_TO_GEMINI` | `false` | When `true` in `ml` mode with a valid `GEMINI_API_KEY`, transparently falls back to Gemini Vision (response marks `provider: "gemini"` and `fallback_used: true`) |
+| `PORT` | `3000` | Express server port |
+| `VITE_API_URL` | `""` | Optional frontend API base URL when hosted on a different origin |
+| `FRESHNESS_WEIGHTS_PATH` | `models/apple_freshness_best.pt` | Optional override path for the EfficientNet-B0 checkpoint |
+| `DEFECT_WEIGHTS_PATH` | `models/apple_defects_best.pt` | Optional override path for the YOLO11 segmentation checkpoint |
 
 ## Running the Application
 
@@ -154,11 +172,11 @@ python -m pytest tests/ -v
 - `npm run lint` (`tsc --noEmit`): **PASS** (0 errors)
 - `npm run build` (`vite build` + `esbuild server.ts`): **PASS**
 - `npm run test:frontend` (`tests/frontend.test.tsx`): **PASS** (6/6 groups — `localStorage` persistence, duplicate guard, corrupted storage recovery, filtering, Dashboard 5-grade & 7-day analytics, RFC 4180 CSV export, all 6 routes, 404 fallback, and responsive navigation)
-- `python -m pytest tests/ -v`: **PASS** — **51 passed, 0 failed, 0 skipped**:
+- `python -m pytest tests/ -v`: **PASS** — **56 passed, 0 failed, 0 skipped**:
   - `tests/test_scoring.py` (31 passed): grade thresholds, score bounds, mold/rot/freshness caps, malformed inputs
-  - `tests/test_training_validation.py` (5 passed): split separation, `apple_defects.yaml` mapping, polygon label checks
-  - `tests/test_ml_api.py` (12 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), and mocked overlapping-mask union area
-  - `tests/test_api_integration.py` (3 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), missing ML weights (`503`), unsupported produce (`422`), and mocked upstream contract/error sanitization
+  - `tests/test_training_validation.py` (7 passed): split separation, `apple_defects.yaml` mapping, polygon/normalized-coord label checks, freshness & defect dataset audit scripts (corrupt images, imbalance, missing labels, missing apple polygon, cross-split leakage)
+  - `tests/test_ml_api.py` (14 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), freshness classification pipeline, multi-class defect segmentation & mask resizing, and overlapping-mask union area
+  - `tests/test_api_integration.py` (4 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, and opt-in `ML_FALLBACK_TO_GEMINI` end-to-end grading fallback
 
 > **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and a local test upstream server—they do **not** run live Google Gemini API calls or real trained PyTorch/YOLO model inference. Live Gemini grading requires a real `GEMINI_API_KEY` in `.env`, and real local Apple ML inference requires trained `.pt` weights in `models/`.
 
@@ -274,24 +292,36 @@ The FastAPI service loads models once at startup (no per-request reloading), rep
 
 </details>
 
-### Dataset Preparation, Training & Evaluation Commands
+### Dataset Acquisition, Annotation & Validation
 
-See [data/README.md](data/README.md) for full dataset guidelines.
+Large datasets are intentionally excluded from Git. Collect original, diverse Apple photos (healthy, bruised, spotted, cut/cracked, discolored, pest-damaged, rotten, moldy across varied lighting and non-white backgrounds) and organize them as documented in [data/README.md](data/README.md):
+
+- **Freshness Classification (`data/raw/apple_freshness/`):** Four class subfolders (`fresh/`, `ripe/`, `overripe/`, `decayed/`). Avoid placing augmented copies of the same original across splits.
+- **Defect Segmentation (`data/processed/apple_defects/`):** YOLO polygon annotations (`<class_id> <x1> <y1> <x2> <y2> <x3> <y3> ...` with coordinates normalized to `[0.0, 1.0]`) using the 9 classes in `training/apple_defects.yaml` (`0: apple`, `1: rot`, `2: mold`, `3: bruise`, `4: dark_spot`, `5: cut`, `6: crack`, `7: discoloration`, `8: pest_damage`). Every labeled image must include a foreground `apple` (`class 0`) polygon.
 
 ```bash
-# 1. Prepare deduplicated Apple freshness train/val/test splits (70/15/15, seed 42)
+# 1. Validate raw freshness images (corrupt files, class balance, duplicates)
+python training/validate_freshness_dataset.py --mode raw
+
+# 2. Prepare deduplicated Apple freshness train/val/test splits (70/15/15, seed 42)
 python training/prepare_classifier_dataset.py
 
-# 2. Train EfficientNet-B0 freshness classifier -> models/apple_freshness_best.pt
+# 3. Validate prepared freshness splits (checks cross-split SHA-256 leakage & split balance)
+python training/validate_freshness_dataset.py --mode processed
+
+# 4. Train EfficientNet-B0 freshness classifier -> models/apple_freshness_best.pt
 python training/train_freshness.py
 
-# 3. Evaluate freshness classifier on held-out test split (accuracy, P/R/F1, confusion matrix)
+# 5. Evaluate freshness classifier on held-out test split (accuracy, P/R/F1, confusion matrix)
 python training/evaluate_freshness.py
 
-# 4. Train YOLO11 defect segmentation -> models/apple_defects_best.pt
+# 6. Validate YOLO11 defect segmentation dataset (missing labels, apple polygon, [0,1] coords, leakage)
+python training/validate_defects_dataset.py --require-test
+
+# 7. Train YOLO11 defect segmentation -> models/apple_defects_best.pt
 python training/train_defects.py
 
-# 5. Evaluate YOLO11 segmentation on held-out test split (box & mask P/R/mAP50/mAP50-95)
+# 8. Evaluate YOLO11 segmentation on held-out test split (box & mask P/R/mAP50/mAP50-95)
 python training/evaluate_defects.py
 ```
 
