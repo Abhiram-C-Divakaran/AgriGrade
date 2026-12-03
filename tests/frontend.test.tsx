@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter } from 'react-router-dom';
 
 class InMemoryStorage implements Storage {
   private readonly store = new Map<string, string>();
@@ -57,31 +57,11 @@ import {
   saveInspection,
   subscribeToInspections,
 } from '../src/lib/inspectionStorage';
-import Navigation from '../src/components/Navigation';
-import Home from '../src/pages/Home';
-import Grade from '../src/pages/Grade';
-import History from '../src/pages/History';
-import Dashboard from '../src/pages/Dashboard';
-import HowItWorks from '../src/pages/HowItWorks';
-import About from '../src/pages/About';
+import { AppRoutes } from '../src/App';
 
 function renderRoute(initialEntry: string): string {
   return renderToStaticMarkup(
-    createElement(
-      MemoryRouter,
-      { initialEntries: [initialEntry] },
-      createElement(Navigation),
-      createElement(
-        Routes,
-        null,
-        createElement(Route, { path: '/', element: createElement(Home) }),
-        createElement(Route, { path: '/grade', element: createElement(Grade) }),
-        createElement(Route, { path: '/history', element: createElement(History) }),
-        createElement(Route, { path: '/dashboard', element: createElement(Dashboard) }),
-        createElement(Route, { path: '/how-it-works', element: createElement(HowItWorks) }),
-        createElement(Route, { path: '/about', element: createElement(About) }),
-      ),
-    ),
+    createElement(MemoryRouter, { initialEntries: [initialEntry] }, createElement(AppRoutes)),
   );
 }
 
@@ -215,7 +195,12 @@ assert.ok(howHtml.includes('YOLO11'));
 
 const aboutHtml = renderRoute('/about');
 assert.ok(aboutHtml.includes('About AgriGrade AI'));
-console.log('[PASS] All 6 frontend routes and responsive Navigation render cleanly');
+
+const notFoundHtml = renderRoute('/non-existent-route-check');
+assert.ok(notFoundHtml.includes('404'));
+assert.ok(notFoundHtml.includes('Page Not Found'));
+assert.ok(notFoundHtml.includes('Go Home'));
+console.log('[PASS] All 6 frontend routes, 404 fallback route, and responsive Navigation render cleanly');
 
 // 6. Delete, corrupted storage recovery, and clear
 assert.equal(deleteInspection('INS-FINAL-002'), true);

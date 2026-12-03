@@ -68,6 +68,10 @@ python -m venv .venv
 # macOS / Linux:
 # source .venv/bin/activate
 
+# Lightweight API + automated tests (without PyTorch/Ultralytics):
+pip install -r ml_backend/requirements-test.txt
+
+# OR full ML training & local inference stack (PyTorch, Torchvision, Ultralytics, OpenCV):
 pip install -r ml_backend/requirements.txt
 ```
 
@@ -127,18 +131,43 @@ Health checks:
 - Express API: `http://localhost:3000/api/health`
 - Python ML Service: `http://localhost:8000/health`
 
-## Testing Commands
+## Testing & Continuous Integration
 
-Run all automated checks from the repository root:
+Run all verified automated checks from the repository root:
 
 ```bash
+npm install
 npm run lint
 npm run build
 npm run test:frontend
+python -m pytest tests/test_scoring.py -v
+python -m pytest tests/test_training_validation.py -v
+python -m pytest tests/test_ml_api.py -v
+python -m pytest tests/test_api_integration.py -v
 python -m pytest tests/ -v
 ```
 
-*(Note: `tests/test_api_integration.py` automatically tests the built Express bundle `dist/server.cjs` and live `uvicorn` FastAPI service; run `npm run build` before `pytest` so those integration tests execute rather than skip.)*
+*(Run `npm run build` before `pytest` so `dist/server.cjs` exists and `tests/test_api_integration.py` executes rather than skipping.)*
+
+### Latest Verified Automated Results
+
+- `npm run lint` (`tsc --noEmit`): **PASS** (0 errors)
+- `npm run build` (`vite build` + `esbuild server.ts`): **PASS**
+- `npm run test:frontend` (`tests/frontend.test.tsx`): **PASS** (6/6 groups — `localStorage` persistence, duplicate guard, corrupted storage recovery, filtering, Dashboard 5-grade & 7-day analytics, RFC 4180 CSV export, all 6 routes, 404 fallback, and responsive navigation)
+- `python -m pytest tests/ -v`: **PASS** — **51 passed, 0 failed, 0 skipped**:
+  - `tests/test_scoring.py` (31 passed): grade thresholds, score bounds, mold/rot/freshness caps, malformed inputs
+  - `tests/test_training_validation.py` (5 passed): split separation, `apple_defects.yaml` mapping, polygon label checks
+  - `tests/test_ml_api.py` (12 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), and mocked overlapping-mask union area
+  - `tests/test_api_integration.py` (3 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), missing ML weights (`503`), unsupported produce (`422`), and mocked upstream contract/error sanitization
+
+> **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and a local test upstream server—they do **not** run live Google Gemini API calls or real trained PyTorch/YOLO model inference. Live Gemini grading requires a real `GEMINI_API_KEY` in `.env`, and real local Apple ML inference requires trained `.pt` weights in `models/`.
+
+### GitHub Actions CI (`.github/workflows/ci.yml`)
+
+Every push to `main` and every pull request automatically runs:
+1. Node.js 20 setup + `npm install` + `npm run lint` + `npm run build` + `npm run test:frontend`
+2. Python 3.12 setup + `pip install -r ml_backend/requirements-test.txt`
+3. Python syntax check (`py_compile`) + all unit tests + Express–FastAPI integration tests (`pytest tests/ -v`) without requiring real API keys or trained weights.
 
 ## End-to-End Demo Workflow
 
