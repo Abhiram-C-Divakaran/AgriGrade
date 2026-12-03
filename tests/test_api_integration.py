@@ -128,6 +128,11 @@ def test_express_gemini_validation_and_missing_key() -> None:
             assert home.status_code == 200
             assert "AgriGrade AI" in home.text
 
+            # Unknown frontend route falls back to SPA index.html so React Router renders 404 UI
+            spa_fallback = client.get(f"{base}/non-existent-route-test")
+            assert spa_fallback.status_code == 200
+            assert "AgriGrade AI" in spa_fallback.text
+
             health = client.get(f"{base}/api/health")
             assert health.status_code == 503
             hbody = health.json()

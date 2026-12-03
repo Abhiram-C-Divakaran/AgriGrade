@@ -154,7 +154,7 @@ Use this walkthrough during evaluation:
 8. **View Inspection Details:** Click the eye icon on any row to open the Inspection Details modal with full breakdown.
 9. **Open Dashboard Analytics (`/dashboard`):** Verify that Total Inspected, Average Quality Score, Rejection Rate, 5-grade breakdown, Quality Grade Distribution chart, 7-day trend chart, Common Defects chart, and Recent Inspections table reflect the real saved inspections.
 10. **Export CSV:** Click **Export CSV** on `/history` or **Export Report** on `/dashboard` and open the downloaded `.csv` file.
-11. *(Optional — Demonstrate Custom ML Provider Readiness Honestly):* Switch `.env` to `ANALYSIS_PROVIDER="ml"`, start the Python FastAPI service (`uvicorn ml_backend.main:app --port 8000`), restart Express, and open `/grade`. If trained `.pt` weights are not placed in `models/`, the UI accurately reports **ML Pipeline Not Ready** with the exact missing weight filenames (`models/apple_freshness_best.pt`, `models/apple_defects_best.pt`) and refuses to fabricate predictions.
+11. *(Optional — Demonstrate Custom ML Provider Readiness Honestly):* Switch `.env` to `ANALYSIS_PROVIDER="ml"`, start the Python FastAPI service (`python -m uvicorn ml_backend.main:app --port 8000`), restart Express, and open `/grade`. If trained `.pt` weights are not placed in `models/`, the UI accurately reports **ML Pipeline Not Ready** with the exact missing weight filenames (`models/apple_freshness_best.pt`, `models/apple_defects_best.pt`) and refuses to fabricate predictions.
 
 ## AI/ML Pipeline Details, Training & Evaluation
 
