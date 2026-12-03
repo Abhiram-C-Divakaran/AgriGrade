@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import random
 import shutil
 from pathlib import Path
+from typing import Any, Dict
 
 from PIL import Image
 
@@ -79,8 +81,36 @@ def validate_source_classes(source_dir: Path = SOURCE) -> None:
         )
 
 
+def load_source_registry(source_dir: Path = SOURCE) -> Dict[str, Dict[str, Any]]:
+    sources_file = source_dir / "sources.json"
+    if not sources_file.is_file():
+        return {}
+    try:
+        data = json.loads(sources_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("sources"), dict):
+            return data["sources"]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def resolve_source_metadata(
+    source_path: Path,
+    registry: Dict[str, Dict[str, Any]],
+) -> tuple[str, str]:
+    stem = source_path.stem.lower()
+    for slug, meta in registry.items():
+        if stem.startswith(f"{slug.lower()}_"):
+            return str(meta.get("name", slug)), str(meta.get("license", "unspecified"))
+    if len(registry) == 1:
+        only_slug, meta = next(iter(registry.items()))
+        return str(meta.get("name", only_slug)), str(meta.get("license", "unspecified"))
+    return "local_raw_folder", "unspecified"
+
+
 def main() -> None:
     validate_source_classes(SOURCE)
+    source_registry = load_source_registry(SOURCE)
 
     seen_sha: set[str] = set()
     seen_phash: set[str] = set()
@@ -139,12 +169,17 @@ def main() -> None:
                 filename = f"{class_name}_{index:06d}{source_path.suffix.lower()}"
                 destination = destination_dir / filename
                 shutil.copy2(source_path, destination)
+                dataset_source, dataset_license = resolve_source_metadata(
+                    source_path, source_registry
+                )
                 rows.append(
                     {
                         "image_path": str(destination.relative_to(ROOT)),
                         "class": class_name,
                         "split": split_name,
                         "source_path": str(source_path.relative_to(ROOT)),
+                        "dataset_source": dataset_source,
+                        "license": dataset_license,
                         "sha256": sha_by_path[source_path],
                     }
                 )
@@ -157,7 +192,15 @@ def main() -> None:
     with MANIFEST.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["image_path", "class", "split", "source_path", "sha256"],
+            fieldnames=[
+                "image_path",
+                "class",
+                "split",
+                "source_path",
+                "dataset_source",
+                "license",
+                "sha256",
+            ],
         )
         writer.writeheader()
         writer.writerows(rows)

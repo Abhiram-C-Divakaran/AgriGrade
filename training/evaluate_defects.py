@@ -190,11 +190,21 @@ def evaluate_model(
 
     box_group = getattr(metrics, "box", None)
     seg_group = getattr(metrics, "seg", None)
+    cm_obj = getattr(metrics, "confusion_matrix", None)
+    cm_matrix = getattr(cm_obj, "matrix", None)
+    confusion_matrix_list = cm_matrix.tolist() if cm_matrix is not None and hasattr(cm_matrix, "tolist") else None
+
+    split_image_counts = {
+        "train": len(list_images(data_root / "images" / "train")),
+        "val": len(list_images(data_root / "images" / "val")),
+        "test": len(list_images(data_root / "images" / "test")),
+    }
 
     summary: Dict[str, Any] = {
         "weights": str(weights_path),
         "split": split,
         "images_evaluated": image_count,
+        "split_image_counts": split_image_counts,
         "box": {
             "precision": _safe_metric(box_group, "mp"),
             "recall": _safe_metric(box_group, "mr"),
@@ -209,9 +219,11 @@ def evaluate_model(
             "mAP50-95": _safe_metric(seg_group, "map"),
             "per_class": _extract_per_class_metrics(seg_group, names),
         },
+        "confusion_matrix": confusion_matrix_list,
     }
 
     print(f"\n--- Apple Defect Segmentation Evaluation ({split} split, {image_count} images) ---")
+    print("Dataset split image counts:", split_image_counts)
     print("Box metrics:", {k: v for k, v in summary["box"].items() if k != "per_class"})
     print(
         "Segmentation metrics:",
@@ -221,6 +233,8 @@ def evaluate_model(
         print("\nPer-class segmentation performance:")
         for cls_name, vals in summary["segmentation"]["per_class"].items():
             print(f"  {cls_name:<15} mAP50={vals['mAP50']}  mAP50-95={vals['mAP50-95']}")
+    if confusion_matrix_list is not None:
+        print(f"\nConfusion matrix captured ({len(confusion_matrix_list)}x{len(confusion_matrix_list[0])}; see metrics.json and confusion_matrix.png).")
 
     save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
     save_dir.mkdir(parents=True, exist_ok=True)

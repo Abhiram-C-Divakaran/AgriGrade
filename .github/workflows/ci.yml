@@ -51,8 +51,11 @@ jobs:
             ml_backend/analyzer.py \
             ml_backend/scoring.py \
             training/prepare_classifier_dataset.py \
+            training/organize_downloaded_dataset.py \
+            training/convert_labelme_to_yolo_seg.py \
             training/validate_freshness_dataset.py \
             training/validate_defects_dataset.py \
+            training/validate_real_world.py \
             training/train_freshness.py \
             training/evaluate_freshness.py \
             training/train_defects.py \
@@ -60,7 +63,8 @@ jobs:
             tests/test_scoring.py \
             tests/test_ml_api.py \
             tests/test_training_validation.py \
-            tests/test_api_integration.py
+            tests/test_api_integration.py \
+            tests/test_real_models_integration.py
 
       - name: Run Python unit tests
         run: |

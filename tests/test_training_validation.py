@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import pytest
 from PIL import Image
 
 from training import (
+    convert_labelme_to_yolo_seg,
     evaluate_defects,
+    organize_downloaded_dataset,
     prepare_classifier_dataset,
     train_defects,
     validate_defects_dataset,
     validate_freshness_dataset,
+    validate_real_world,
 )
 
 
@@ -148,4 +152,79 @@ def test_validate_defects_dataset_detects_missing_labels_apple_polygon_and_coord
     assert bad_lbl_report["valid"] is False
     assert len(bad_lbl_report["invalid_label_lines"]) == 1
     assert len(bad_lbl_report["images_missing_apple_polygon"]) == 1
+
+
+def test_organize_downloaded_dataset_records_sources_and_excludes_augmented(tmp_path: Path) -> None:
+    dl_dir = tmp_path / "downloaded"
+    out_dir = tmp_path / "raw_out"
+    _save_dummy_image(dl_dir / "Apple_Fresh" / "orig_1.jpg", (210, 40, 40))
+    _save_dummy_image(dl_dir / "Apple_Fresh" / "aug_copy_1.jpg", (200, 45, 45))
+    (dl_dir / "Apple_Fresh" / "corrupt.jpg").write_bytes(b"corrupt")
+    _save_dummy_image(dl_dir / "Apple_Rotten" / "rot_1.jpg", (70, 50, 30))
+
+    summary = organize_downloaded_dataset.organize_freshness_source(
+        source_root=dl_dir,
+        class_map={"Apple_Fresh": "fresh", "Apple_Rotten": "decayed"},
+        source_name="FruitVision",
+        source_license="CC BY 4.0",
+        source_url="https://doi.org/10.17632/xkbjx8959c.2",
+        output_root=out_dir,
+        exclude_substrings=["aug"],
+    )
+
+    assert summary["copied_by_class"]["fresh"] == 1
+    assert summary["copied_by_class"]["decayed"] == 1
+    assert summary["skipped_excluded"] == 1
+    assert summary["skipped_corrupt"] == 1
+
+    registry = prepare_classifier_dataset.load_source_registry(out_dir)
+    assert "fruitvision" in registry
+    assert registry["fruitvision"]["license"] == "CC BY 4.0"
+
+    copied_img = next((out_dir / "fresh").glob("*.jpg"))
+    src_name, src_license = prepare_classifier_dataset.resolve_source_metadata(copied_img, registry)
+    assert src_name == "FruitVision"
+    assert src_license == "CC BY 4.0"
+
+
+def test_convert_labelme_to_yolo_seg_produces_valid_splits(tmp_path: Path) -> None:
+    labelme_dir = tmp_path / "labelme"
+    yolo_out = tmp_path / "yolo_out"
+    labelme_dir.mkdir(parents=True)
+
+    for idx in range(4):
+        img_name = f"apple_{idx}.jpg"
+        _save_dummy_image(labelme_dir / img_name, (180 + idx * 10, 40, 40))
+        payload = {
+            "imagePath": img_name,
+            "shapes": [
+                {"label": "apple", "points": [[6, 6], [58, 6], [58, 58], [6, 58]]},
+                {"label": "bruise", "points": [[16, 16], [28, 16], [28, 28], [16, 28]]},
+            ],
+        }
+        (labelme_dir / f"apple_{idx}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    result = convert_labelme_to_yolo_seg.convert_labelme_directory(
+        input_dir=labelme_dir,
+        output_dir=yolo_out,
+        source_name="ManualTest",
+        source_license="CC BY 4.0",
+    )
+    assert sum(result["counts"].values()) == 4
+    assert Path(result["manifest"]).is_file()
+
+    audit = validate_defects_dataset.validate_defects_dataset(yolo_out, require_test=True)
+    assert audit["valid"] is True
+    assert audit["image_counts"]["test"] >= 1
+
+
+def test_real_world_validator_refuses_to_run_without_trained_models(tmp_path: Path) -> None:
+    gt_csv = tmp_path / "gt.csv"
+    gt_csv.write_text(
+        "image_path,expected_freshness,expected_defects,expected_grade\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="not loaded"):
+        validate_real_world.run_real_world_validation(gt_csv, tmp_path / "out.json")
+
 
