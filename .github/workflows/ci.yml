@@ -78,8 +78,8 @@ jobs:
           GEMINI_API_KEY: ""
         run: python -m pytest tests/test_api_integration.py -v
 
-      - name: Run complete pytest suite
+      - name: Run complete lightweight pytest suite (excludes real trained-model tests)
         env:
           ANALYSIS_PROVIDER: gemini
           GEMINI_API_KEY: ""
-        run: python -m pytest tests/ -v
+        run: python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v

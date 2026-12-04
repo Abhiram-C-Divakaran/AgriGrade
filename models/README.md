@@ -38,12 +38,12 @@ python -m uvicorn ml_backend.main:app --host 0.0.0.0 --port 8000
 
 ## Current Status & Held-Out Evaluation Metrics
 
-| Artifact | Status | File Size | Held-Out Test Metrics |
+| Artifact | Status | File Size & SHA-256 | Held-Out Test Metrics |
 | --- | --- | --- | --- |
-| `models/apple_freshness_best.pt` | **Not yet trained** (no dataset supplied) | N/A | Run `python training/evaluate_freshness.py` after training (`runs/apple_freshness_eval.json`) |
-| `models/apple_defects_best.pt` | **Not yet trained** (no dataset supplied) | N/A | Run `python training/evaluate_defects.py` after training (`runs/apple_defects_eval/metrics.json`) |
+| `models/apple_freshness_best.pt` | **Trained & Evaluated Locally** (gitignored; EfficientNet-B0, 15 epochs, seed 42, CC BY 4.0 corpus of 1,863 unique apples) | `16,349,381` bytes (`15.6 MB`)<br>SHA-256: `eb88d031660e8fc04f966a5ea82eb3c5b9e53a4efc55e1a215ba597a7444e58b` | **305 unseen test images** (`runs/apple_freshness_eval.json`):<br>Accuracy: **79.67%** (`0.7967`), Macro F1: **0.7683**, Weighted F1: **0.7887**<br>Per-class F1: `ripe` **0.8632**, `decayed` **0.8439**, `fresh` **0.7949**, `overripe` **0.5714** (best val epoch 15: acc `0.8594`, macro-F1 `0.8434`) |
+| `models/apple_defects_best.pt` | **Not yet trained** (no public open-license dataset supplies polygon masks for all 9 required defect classes) | N/A | Run `python training/evaluate_defects.py` after training (`runs/apple_defects_eval.json`) |
 
-The FastAPI service intentionally reports `ai_ready: false` (HTTP `503`) until **both** checkpoints exist and load cleanly.
+The FastAPI service intentionally reports `ai_ready: false` (HTTP `503`, `ML_PARTIALLY_LOADED` when only the freshness model is loaded) until **both** checkpoints exist and load cleanly.
 
 ## Artifact Distribution Guidelines (Fresh Installations)
 

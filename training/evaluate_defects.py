@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
@@ -9,8 +11,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_YAML = ROOT / "training" / "apple_defects.yaml"
 DATA_ROOT = ROOT / "data" / "processed" / "apple_defects"
+MANIFEST = ROOT / "data" / "processed" / "apple_defects_manifest.csv"
+PROVENANCE = ROOT / "data" / "processed" / "apple_defects_provenance.json"
 RUNS_DIR = ROOT / "runs"
 GENERATED_YAML = RUNS_DIR / "apple_defects.generated.yaml"
+REPORT_OUTPUT = RUNS_DIR / "apple_defects_eval.json"
 MODEL_WEIGHTS = ROOT / "models" / "apple_defects_best.pt"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -156,6 +161,28 @@ def _extract_per_class_metrics(metric_group: Any, names: Dict[int, str]) -> Dict
     return per_class
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_provenance(data_root: Path) -> Dict[str, Any]:
+    if PROVENANCE.is_file():
+        try:
+            return json.loads(PROVENANCE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "data_root": str(data_root),
+        "manifest_present": MANIFEST.is_file(),
+        "manifest_path": str(MANIFEST) if MANIFEST.is_file() else None,
+        "manifest_sha256": _file_sha256(MANIFEST) if MANIFEST.is_file() else None,
+    }
+
+
 def evaluate_model(
     weights_path: Path = MODEL_WEIGHTS,
     data_root: Path = DATA_ROOT,
@@ -201,8 +228,20 @@ def evaluate_model(
     }
 
     summary: Dict[str, Any] = {
-        "weights": str(weights_path),
-        "split": split,
+        "evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "model": {
+            "weights_path": str(weights_path),
+            "weights_sha256": _file_sha256(weights_path),
+            "weights_size_bytes": weights_path.stat().st_size,
+            "architecture": "yolo11-seg",
+            "classes": names,
+        },
+        "dataset_provenance": _load_provenance(data_root),
+        "evaluation_configuration": {
+            "split": split,
+            "imgsz": 640,
+            "config_yaml": str(CONFIG_YAML),
+        },
         "images_evaluated": image_count,
         "split_image_counts": split_image_counts,
         "box": {
@@ -220,6 +259,10 @@ def evaluate_model(
             "per_class": _extract_per_class_metrics(seg_group, names),
         },
         "confusion_matrix": confusion_matrix_list,
+        "known_limitations": [
+            "Evaluates held-out apple defect segmentation split only; validate on unseen phone photos.",
+            "Defect area accuracy depends on foreground 'apple' polygon recall under varied lighting and occlusion.",
+        ],
     }
 
     print(f"\n--- Apple Defect Segmentation Evaluation ({split} split, {image_count} images) ---")
@@ -234,13 +277,16 @@ def evaluate_model(
         for cls_name, vals in summary["segmentation"]["per_class"].items():
             print(f"  {cls_name:<15} mAP50={vals['mAP50']}  mAP50-95={vals['mAP50-95']}")
     if confusion_matrix_list is not None:
-        print(f"\nConfusion matrix captured ({len(confusion_matrix_list)}x{len(confusion_matrix_list[0])}; see metrics.json and confusion_matrix.png).")
+        print(f"\nConfusion matrix captured ({len(confusion_matrix_list)}x{len(confusion_matrix_list[0])}; see {REPORT_OUTPUT}).")
+
+    serialized = json.dumps(summary, indent=2)
+    REPORT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_OUTPUT.write_text(serialized, encoding="utf-8")
 
     save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
     save_dir.mkdir(parents=True, exist_ok=True)
-    report_path = save_dir / "metrics.json"
-    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"Saved evaluation metrics to: {report_path}")
+    (save_dir / "metrics.json").write_text(serialized, encoding="utf-8")
+    print(f"Saved evaluation report to: {REPORT_OUTPUT}")
     return summary
 
 

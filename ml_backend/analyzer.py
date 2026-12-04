@@ -31,6 +31,7 @@ DEFECT_WEIGHTS = Path(
 
 SUPPORTED_PRODUCE = ("apple",)
 FRESHNESS_IMAGE_SIZE = (224, 224)
+DEFECT_IMAGE_SIZE = 640
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 VALID_FRESHNESS_STAGES = {"fresh", "unripe", "nearly ripe", "nearly_ripe", "ripe", "overripe", "decayed"}
@@ -80,20 +81,23 @@ _defect_attempt_sig: Tuple[str, int, int] | None = None
 _freshness_load_error: str | None = None
 _defect_load_error: str | None = None
 
-freshness_transform = (
-    tv_transforms.Compose(
+def _build_freshness_transform(
+    input_size: Tuple[int, int] = FRESHNESS_IMAGE_SIZE,
+    mean: List[float] = IMAGENET_MEAN,
+    std: List[float] = IMAGENET_STD,
+) -> Any:
+    if tv_transforms is None:
+        return None
+    return tv_transforms.Compose(
         [
-            tv_transforms.Resize(FRESHNESS_IMAGE_SIZE),
+            tv_transforms.Resize(input_size),
             tv_transforms.ToTensor(),
-            tv_transforms.Normalize(
-                mean=IMAGENET_MEAN,
-                std=IMAGENET_STD,
-            ),
+            tv_transforms.Normalize(mean=mean, std=std),
         ]
     )
-    if tv_transforms is not None
-    else None
-)
+
+
+freshness_transform = _build_freshness_transform()
 
 
 def _file_signature(path: Path) -> Tuple[str, int, int] | None:
@@ -141,7 +145,7 @@ def reset_model_cache() -> None:
 
 
 def _load_models(force: bool = False) -> None:
-    global freshness_model, freshness_classes, defect_model
+    global freshness_model, freshness_classes, freshness_transform, defect_model
     global _freshness_attempt_sig, _defect_attempt_sig
     global _freshness_load_error, _defect_load_error
 
@@ -201,9 +205,38 @@ def _load_models(force: bool = False) -> None:
 
                         freshness_model = model
                         freshness_classes = [str(c).strip() for c in classes]
+
+                        # Sync inference preprocessing with metadata stored inside the checkpoint.
+                        ckpt_size = checkpoint.get("input_size") if isinstance(checkpoint, dict) else None
+                        ckpt_norm = checkpoint.get("normalization") if isinstance(checkpoint, dict) else None
+                        size_tuple = (
+                            (int(ckpt_size[0]), int(ckpt_size[1]))
+                            if isinstance(ckpt_size, (list, tuple)) and len(ckpt_size) == 2
+                            else FRESHNESS_IMAGE_SIZE
+                        )
+                        norm_mean = (
+                            [float(v) for v in ckpt_norm["mean"]]
+                            if isinstance(ckpt_norm, dict)
+                            and isinstance(ckpt_norm.get("mean"), (list, tuple))
+                            and len(ckpt_norm["mean"]) == 3
+                            else IMAGENET_MEAN
+                        )
+                        norm_std = (
+                            [float(v) for v in ckpt_norm["std"]]
+                            if isinstance(ckpt_norm, dict)
+                            and isinstance(ckpt_norm.get("std"), (list, tuple))
+                            and len(ckpt_norm["std"]) == 3
+                            else IMAGENET_STD
+                        )
+                        freshness_transform = _build_freshness_transform(
+                            input_size=size_tuple,
+                            mean=norm_mean,
+                            std=norm_std,
+                        )
                         logger.info(
-                            "Loaded apple freshness classifier (%d classes) on %s",
+                            "Loaded apple freshness classifier (%d classes, input=%s) on %s",
                             len(freshness_classes),
+                            size_tuple,
                             DEVICE,
                         )
                     except Exception as exc:
@@ -421,14 +454,17 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
     if defect_model is None:
         raise RuntimeError("Defect segmentation model is not loaded.")
 
+    image_array = np.array(image)
     rgb_image = image.convert("RGB") if image.mode != "RGB" else image
-    image_array = np.array(rgb_image)
-    height, width = image_array.shape[:2]
+    width, height = rgb_image.size
     if height <= 0 or width <= 0:
         raise InvalidImageError("Uploaded image has invalid dimensions.")
 
+    # Pass a PIL RGB Image directly to Ultralytics YOLO (passing a numpy array assumes OpenCV BGR
+    # channel ordering, which would swap Red and Blue channels on RGB images).
     predict_kwargs: Dict[str, Any] = {
-        "source": image_array,
+        "source": rgb_image,
+        "imgsz": DEFECT_IMAGE_SIZE,
         "conf": 0.25,
         "verbose": False,
     }
@@ -439,6 +475,7 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
         predictions = defect_model.predict(**predict_kwargs)
     except TypeError:
         predict_kwargs.pop("device", None)
+        predict_kwargs.pop("imgsz", None)
         predictions = defect_model.predict(**predict_kwargs)
 
     if not predictions:

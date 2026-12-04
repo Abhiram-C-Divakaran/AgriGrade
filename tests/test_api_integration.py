@@ -80,7 +80,12 @@ def _start_express(port: int, extra_env: dict[str, str], client: httpx.Client) -
     return proc
 
 
-def _start_uvicorn(port: int, client: httpx.Client) -> subprocess.Popen:
+def _start_uvicorn(
+    port: int, client: httpx.Client, extra_env: dict[str, str] | None = None
+) -> subprocess.Popen:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -93,6 +98,7 @@ def _start_uvicorn(port: int, client: httpx.Client) -> subprocess.Popen:
             str(port),
         ],
         cwd=str(REPO_ROOT),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -184,10 +190,14 @@ def test_express_gemini_validation_and_missing_key() -> None:
 
 
 @requires_built_express
-def test_express_and_live_fastapi_ml_integration() -> None:
+def test_express_and_live_fastapi_ml_integration(tmp_path: Path) -> None:
     express_port = _free_port()
     ml_port = _free_port()
     jpg = _make_image_bytes("JPEG")
+    missing_weights_env = {
+        "FRESHNESS_WEIGHTS_PATH": str(tmp_path / "missing_freshness.pt"),
+        "DEFECT_WEIGHTS_PATH": str(tmp_path / "missing_defects.pt"),
+    }
 
     with httpx.Client(trust_env=False, timeout=15.0) as client:
         express_proc = _start_express(
@@ -212,8 +222,8 @@ def test_express_and_live_fastapi_ml_integration() -> None:
             assert a_down.status_code == 503
             assert a_down.json()["error"] == "ML_SERVICE_UNAVAILABLE"
 
-            # 2. Start live FastAPI service (weights absent)
-            uv_proc = _start_uvicorn(ml_port, client)
+            # 2. Start live FastAPI service (isolated missing weights)
+            uv_proc = _start_uvicorn(ml_port, client, extra_env=missing_weights_env)
 
             h_up = client.get(f"{base}/api/health")
             assert h_up.status_code == 503
@@ -354,7 +364,7 @@ def test_express_upstream_contract_and_error_sanitization() -> None:
 
 
 @requires_built_express
-def test_express_gemini_fallback_and_end_to_end_grading() -> None:
+def test_express_gemini_fallback_and_end_to_end_grading(tmp_path: Path) -> None:
     """Verify ML -> Gemini fallback when ML is unavailable or produce is unsupported,
     and end-to-end grading via the real @google/genai client pointed at a local HTTP test stub."""
     gemini_stub_port = _free_port()
@@ -451,8 +461,15 @@ def test_express_gemini_fallback_and_end_to_end_grading() -> None:
             assert b_down["quality_score"] == 86
             assert b_down["grade"] == "B"
 
-            # 3. Start live FastAPI (missing weights) -> non-Apple produce ("mango") also falls back cleanly
-            uv_proc = _start_uvicorn(ml_port, client)
+            # 3. Start live FastAPI (isolated missing weights) -> non-Apple produce ("mango") also falls back cleanly
+            uv_proc = _start_uvicorn(
+                ml_port,
+                client,
+                extra_env={
+                    "FRESHNESS_WEIGHTS_PATH": str(tmp_path / "missing_freshness.pt"),
+                    "DEFECT_WEIGHTS_PATH": str(tmp_path / "missing_defects.pt"),
+                },
+            )
             stub_payload["produce"] = "mango"
             r_mango = client.post(
                 f"{base}/api/analyze",

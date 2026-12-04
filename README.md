@@ -172,20 +172,22 @@ python -m pytest tests/ -v
 - `npm run lint` (`tsc --noEmit`): **PASS** (0 errors)
 - `npm run build` (`vite build` + `esbuild server.ts`): **PASS**
 - `npm run test:frontend` (`tests/frontend.test.tsx`): **PASS** (6/6 groups — `localStorage` persistence, duplicate guard, corrupted storage recovery, filtering, Dashboard 5-grade & 7-day analytics, RFC 4180 CSV export, all 6 routes, 404 fallback, and responsive navigation)
-- `python -m pytest tests/ -v`: **PASS** — **56 passed, 0 failed, 0 skipped**:
+- `python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v` (lightweight CI suite): **PASS — 61 passed, 0 failed, 0 skipped**:
   - `tests/test_scoring.py` (31 passed): grade thresholds, score bounds, mold/rot/freshness caps, malformed inputs
-  - `tests/test_training_validation.py` (7 passed): split separation, `apple_defects.yaml` mapping, polygon/normalized-coord label checks, freshness & defect dataset audit scripts (corrupt images, imbalance, missing labels, missing apple polygon, cross-split leakage)
-  - `tests/test_ml_api.py` (14 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), freshness classification pipeline, multi-class defect segmentation & mask resizing, and overlapping-mask union area
-  - `tests/test_api_integration.py` (4 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, and opt-in `ML_FALLBACK_TO_GEMINI` end-to-end grading fallback
+  - `tests/test_training_validation.py` (11 passed): split separation, `apple_defects.yaml` mapping, polygon/normalized-coord label checks, freshness & defect dataset audit scripts, source provenance & manifest generation (`apple_freshness_provenance.json`, `apple_defects_provenance.json`), Labelme conversion, and real-world validator readiness guards
+  - `tests/test_ml_api.py` (15 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), freshness classification pipeline, multi-class defect segmentation & mask resizing, overlapping-mask union area, and PIL RGB / `imgsz=640` Ultralytics regression check
+  - `tests/test_api_integration.py` (4 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), isolated missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, and opt-in `ML_FALLBACK_TO_GEMINI` end-to-end grading fallback
+- `python -m pytest tests/ -v -rs` (complete suite including real-checkpoint integration tests): **62 passed, 0 failed, 2 skipped**:
+  - `tests/test_real_models_integration.py` (1 passed, 2 skipped): **PASS** on real local `models/apple_freshness_best.pt` loading, unmocked `classify_freshness()` inference on a held-out test apple image, and honest HTTP `503` partial-readiness verification; **2 skipped** for full dual-model `/api/analyze` readiness because `models/apple_defects_best.pt` and `ultralytics` are not yet present.
 
-> **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and a local test upstream server—they do **not** run live Google Gemini API calls or real trained PyTorch/YOLO model inference. Live Gemini grading requires a real `GEMINI_API_KEY` in `.env`, and real local Apple ML inference requires trained `.pt` weights in `models/`.
+> **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and local test servers. `tests/test_real_models_integration.py` executes real unmocked PyTorch inference against the locally trained `models/apple_freshness_best.pt` checkpoint; full dual-model Apple ML grading (`/api/analyze`) remains gated (`503`) until a genuinely trained `models/apple_defects_best.pt` segmentation checkpoint is also available.
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 
 Every push to `main` and every pull request automatically runs:
 1. Node.js 20 setup + `npm install` + `npm run lint` + `npm run build` + `npm run test:frontend`
 2. Python 3.12 setup + `pip install -r ml_backend/requirements-test.txt`
-3. Python syntax check (`py_compile`) + all unit tests + Express–FastAPI integration tests (`pytest tests/ -v`) without requiring real API keys or trained weights.
+3. Python syntax check (`py_compile`) + all unit tests + Express–FastAPI integration tests (`pytest tests/ --ignore=tests/test_real_models_integration.py -v`), keeping lightweight CI cleanly separated from dataset- and checkpoint-dependent tests.
 
 ## End-to-End Demo Workflow
 
@@ -325,9 +327,22 @@ python training/train_defects.py
 python training/evaluate_defects.py
 ```
 
+## Verified ML Training & Evaluation Status
+
+Large datasets (`data/raw/`, `data/processed/`) and model checkpoints (`models/*.pt`) are excluded from Git via `.gitignore` (see [data/README.md](data/README.md) and [models/README.md](models/README.md) for artifact management, checksums, and reproducible setup).
+
+- **Apple Freshness Classifier (`models/apple_freshness_best.pt`, EfficientNet-B0) — Trained & Evaluated Locally:**
+  - **Datasets (both CC BY 4.0):** `Carlosmg23/fruit-ripeness-12clases` (derived from *Fruit Ripeness* v3 by Muhammad's Workspace, Roboflow Universe, CC BY 4.0) + `Project-AgML/fresh_rotten_fruit_classification` `raw` config (Sultana et al. 2022, Mendeley Data DOI `10.17632/bdd69gyhv8.1`, CC BY 4.0).
+  - **Prepared splits (seed 42, 0 corrupted, 0 cross-split/session leakage):** `1,863` unique images (`1,245` train / `313` val / `305` held-out test) across `fresh` (466), `ripe` (605), `overripe` (284), and `decayed` (508).
+  - **Independent held-out test metrics (`runs/apple_freshness_eval.json`, 305 samples):** Accuracy **79.67%** (`0.7967`), Macro Precision **0.7831**, Macro Recall **0.7685**, Macro F1 **0.7683**, Weighted F1 **0.7887** (per-class F1: `ripe` `0.8632`, `decayed` `0.8439`, `fresh` `0.7949`, `overripe` `0.5714`; checkpoint SHA-256: `eb88d031660e8fc04f966a5ea82eb3c5b9e53a4efc55e1a215ba597a7444e58b`).
+- **Apple Defect Segmentation (`models/apple_defects_best.pt`, YOLO11-seg) — Pending Real Polygon Annotations:**
+  - Not yet trained because no public open-license dataset supplies normalized polygon/pixel masks for all 9 required classes (`apple`, `rot`, `mold`, `bruise`, `dark_spot`, `cut`, `crack`, `discoloration`, `pest_damage`). Masks are never fabricated from classification labels.
+  - Because `models/apple_defects_best.pt` is absent, the FastAPI service accurately reports `ai_ready: false` (`503`, `ML_PARTIALLY_LOADED`) and refuses full `/api/analyze` ML grading until defect segmentation is also trained.
+
 ## Known Limitations
 
-- **Trained ML weights and datasets are not bundled:** Local ML inference (`ANALYSIS_PROVIDER=ml`) remains unavailable until you supply datasets, install `ml_backend/requirements.txt` (recommended Python 3.10–3.12), and train both models.
+- **Custom Apple ML pipeline is partially trained:** The EfficientNet-B0 freshness classifier has been trained and evaluated locally (`models/apple_freshness_best.pt`, gitignored), while the YOLO11 defect segmentation model (`models/apple_defects_best.pt`) still requires real 9-class polygon annotations before full custom ML grading (`/api/analyze`) can become ready (`ai_ready: true`). Use `ANALYSIS_PROVIDER=gemini` (or opt-in `ML_FALLBACK_TO_GEMINI=true`) for complete end-to-end grading today.
+- **Freshness model domain & `overripe` recall limitation:** The freshness training corpus maps `Apple Unripe` + raw `fresh` apples into `fresh` and shows its lowest held-out recall on `overripe` (`0.4815`, with 18/54 misclassified as `decayed`). Independent real-world phone-photo validation (`training/validate_real_world.py`) has not yet been executed because full dual-model inference requires both checkpoints.
 - **Custom ML scope is Apple only:** Other produce types use the Gemini provider until produce-specific models are trained.
 - **Browser-local persistence:** Inspection history and dashboard analytics use browser `localStorage` (`agrigrade_inspections_v1`) without storing original base64 images and without a remote multi-user database.
 - **No absolute physical size measurement:** Single-image grading estimates defect surface percentage relative to the visible produce mask; physical size measurement requires a calibration marker.

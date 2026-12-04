@@ -495,3 +495,72 @@ def test_defect_segmentation_selects_largest_apple_and_resizes_masks(
     assert by_type["bruise"]["severity"] == "medium"
     assert union_area == 24.0
 
+
+def test_defect_inference_passes_pil_rgb_image_and_imgsz_640(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard: Ultralytics expects PIL RGB Images (numpy arrays assume OpenCV BGR)."""
+    captured: dict[str, Any] = {}
+
+    class FakeScalar:
+        def __init__(self, value: float):
+            self._v = value
+
+        def item(self) -> float:
+            return self._v
+
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self._arr = arr
+
+        def detach(self) -> "FakeTensor":
+            return self
+
+        def cpu(self) -> "FakeTensor":
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def tolist(self) -> list[Any]:
+            return self._arr.tolist()
+
+    class FakeBox:
+        def __init__(self, cls_id: int, conf: float, coords: list[float]):
+            self.cls = FakeScalar(cls_id)
+            self.conf = FakeScalar(conf)
+            self.xyxy = [FakeTensor(np.array(coords, dtype=np.float32))]
+
+    class FakeMasks:
+        def __init__(self, data: np.ndarray):
+            self.data = FakeTensor(data)
+
+    class FakeResult:
+        def __init__(self, boxes, masks, names):
+            self.boxes = boxes
+            self.masks = masks
+            self.names = names
+
+    class SpyYolo:
+        def predict(self, **kwargs):
+            captured.update(kwargs)
+            apple_mask = np.ones((80, 80), dtype=np.float32)
+            return [
+                FakeResult(
+                    [FakeBox(0, 0.99, [0, 0, 80, 80])],
+                    FakeMasks(np.stack([apple_mask], axis=0)),
+                    {0: "apple"},
+                )
+            ]
+
+    monkeypatch.setattr(analyzer, "defect_model", SpyYolo())
+    rgba_img = Image.new("RGBA", (80, 80), color=(210, 45, 45, 255))
+    defects, union_area = analyzer._extract_defects_and_union_area(rgba_img)
+
+    assert defects == []
+    assert union_area == 0.0
+    assert isinstance(captured["source"], Image.Image)
+    assert captured["source"].mode == "RGB"
+    assert captured["imgsz"] == analyzer.DEFECT_IMAGE_SIZE == 640
+
+

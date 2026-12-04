@@ -212,10 +212,70 @@ def test_convert_labelme_to_yolo_seg_produces_valid_splits(tmp_path: Path) -> No
     )
     assert sum(result["counts"].values()) == 4
     assert Path(result["manifest"]).is_file()
+    prov_path = Path(result["provenance"])
+    assert prov_path.is_file()
+    prov_data = json.loads(prov_path.read_text(encoding="utf-8"))
+    assert prov_data["total_images"] == 4
+    assert prov_data["class_polygon_counts"]["apple"] == 4
+    assert prov_data["class_polygon_counts"]["bruise"] == 4
+    assert "rot" in prov_data["missing_defect_classes"]
+    assert len(prov_data["manifest_sha256"]) == 64
 
     audit = validate_defects_dataset.validate_defects_dataset(yolo_out, require_test=True)
     assert audit["valid"] is True
     assert audit["image_counts"]["test"] >= 1
+
+
+def test_prepare_classifier_dataset_writes_manifest_and_provenance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    raw_dir = tmp_path / "data" / "raw" / "apple_freshness"
+    out_dir = tmp_path / "data" / "processed" / "apple_freshness"
+    manifest = tmp_path / "data" / "processed" / "apple_freshness_manifest.csv"
+    provenance = tmp_path / "data" / "processed" / "apple_freshness_provenance.json"
+
+    for cls_idx, cls in enumerate(prepare_classifier_dataset.CLASSES):
+        for img_idx in range(4):
+            img = Image.new("RGB", (64, 64), color=(30, 30, 30))
+            # Draw a unique spatial block per image so perceptual hashes are genuinely distinct
+            x0 = ((cls_idx * 4 + img_idx) * 7) % 48
+            y0 = ((cls_idx * 13 + img_idx * 9) % 48)
+            for x in range(x0, x0 + 16):
+                for y in range(y0, y0 + 16):
+                    img.putpixel((x, y), (220, 40 + cls_idx * 40, 40 + img_idx * 50))
+            out_img = raw_dir / cls / f"srca_{cls}_{img_idx}.jpg"
+            out_img.parent.mkdir(parents=True, exist_ok=True)
+            img.save(out_img, format="JPEG")
+    (raw_dir / "sources.json").write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "srca": {
+                        "name": "TestSourceA",
+                        "license": "CC BY 4.0",
+                        "url": "https://example.org/dataset",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(prepare_classifier_dataset, "ROOT", tmp_path)
+    monkeypatch.setattr(prepare_classifier_dataset, "SOURCE", raw_dir)
+    monkeypatch.setattr(prepare_classifier_dataset, "OUTPUT", out_dir)
+    monkeypatch.setattr(prepare_classifier_dataset, "MANIFEST", manifest)
+    monkeypatch.setattr(prepare_classifier_dataset, "PROVENANCE", provenance)
+
+    prepare_classifier_dataset.main()
+
+    assert manifest.is_file()
+    assert provenance.is_file()
+    prov = json.loads(provenance.read_text(encoding="utf-8"))
+    assert prov["total_images"] == 16
+    assert prov["sources"]["srca"]["license"] == "CC BY 4.0"
+    assert len(prov["manifest_sha256"]) == 64
+    assert set(prov["class_distribution"].keys()) == set(prepare_classifier_dataset.CLASSES)
 
 
 def test_real_world_validator_refuses_to_run_without_trained_models(tmp_path: Path) -> None:

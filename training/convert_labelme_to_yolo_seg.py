@@ -59,6 +59,8 @@ def convert_labelme_directory(
     output_dir: Path = DATA_ROOT,
     source_name: str = "manual_annotation",
     source_license: str = "unspecified",
+    source_url: str = "",
+    attribution: str = "",
     seed: int = SEED,
 ) -> Dict[str, Any]:
     """Convert Labelme polygon JSON annotations into normalized YOLO11 segmentation splits."""
@@ -200,10 +202,58 @@ def convert_labelme_directory(
         writer.writeheader()
         writer.writerows(manifest_rows)
 
+    class_polygon_counts: Dict[str, Dict[str, int]] = {
+        split_name: {name: 0 for name in EXPECTED_NAMES.values()}
+        for split_name in ("train", "val", "test")
+    }
+    for split_name, split_entries in (("train", train_items), ("val", val_items), ("test", test_items)):
+        for _img_path, yolo_lines, _digest in split_entries:
+            for line in yolo_lines:
+                cls_id = int(line.split()[0])
+                class_polygon_counts[split_name][EXPECTED_NAMES[cls_id]] += 1
+
+    total_by_class = {
+        name: sum(class_polygon_counts[s][name] for s in ("train", "val", "test"))
+        for name in EXPECTED_NAMES.values()
+    }
+    missing_defect_classes = sorted(
+        name for name, cnt in total_by_class.items() if name != "apple" and cnt == 0
+    )
+
+    provenance_path = output_dir.parent / "apple_defects_provenance.json"
+    provenance_payload = {
+        "dataset_name": "AgriGrade Apple Defect Segmentation",
+        "sources": {
+            source_name: {
+                "name": source_name,
+                "url": source_url or "local_manual_annotation",
+                "license": source_license,
+                "attribution": attribution or source_name,
+            }
+        },
+        "total_images": len(manifest_rows),
+        "split_counts": counts,
+        "class_polygon_counts": total_by_class,
+        "split_polygon_distribution": class_polygon_counts,
+        "missing_defect_classes": missing_defect_classes,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": _sha256(manifest_path),
+        "annotation_availability": (
+            "normalized YOLO polygon segmentation annotations"
+            if not missing_defect_classes
+            else f"partial YOLO polygon segmentation annotations (missing: {', '.join(missing_defect_classes)})"
+        ),
+        "seed": seed,
+    }
+    provenance_path.write_text(json.dumps(provenance_payload, indent=2), encoding="utf-8")
+
     return {
         "output_dir": str(output_dir),
         "manifest": str(manifest_path),
+        "provenance": str(provenance_path),
         "counts": counts,
+        "class_polygon_counts": total_by_class,
+        "missing_defect_classes": missing_defect_classes,
         "skipped_duplicates": skipped_duplicates,
         "classes": EXPECTED_NAMES,
     }
@@ -217,6 +267,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=DATA_ROOT, help="Output YOLO dataset root.")
     parser.add_argument("--source-name", default="manual_annotation", help="Dataset source name for manifest.")
     parser.add_argument("--license", dest="source_license", default="CC BY 4.0", help="Dataset license for manifest.")
+    parser.add_argument("--url", dest="source_url", default="", help="Original dataset URL or DOI for provenance.")
+    parser.add_argument("--attribution", default="", help="Attribution statement for provenance.")
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
 
@@ -225,6 +277,8 @@ def main() -> None:
         output_dir=args.output_dir,
         source_name=args.source_name,
         source_license=args.source_license,
+        source_url=args.source_url,
+        attribution=args.attribution,
         seed=args.seed,
     )
     print(json.dumps(result, indent=2))

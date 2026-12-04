@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict
 
 import torch
 from sklearn.metrics import (
@@ -15,20 +18,36 @@ from torchvision import datasets, models, transforms
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "processed" / "apple_freshness" / "test"
+MANIFEST = ROOT / "data" / "processed" / "apple_freshness_manifest.csv"
+PROVENANCE = ROOT / "data" / "processed" / "apple_freshness_provenance.json"
 WEIGHTS = ROOT / "models" / "apple_freshness_best.pt"
 REPORT_OUTPUT = ROOT / "runs" / "apple_freshness_eval.json"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-transform = transforms.Compose(
-    [
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        ),
-    ]
-)
+DEFAULT_INPUT_SIZE = (224, 224)
+DEFAULT_MEAN = [0.485, 0.456, 0.406]
+DEFAULT_STD = [0.229, 0.224, 0.225]
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_provenance() -> Dict[str, Any]:
+    if PROVENANCE.is_file():
+        try:
+            return json.loads(PROVENANCE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "manifest_present": MANIFEST.is_file(),
+        "manifest_path": str(MANIFEST) if MANIFEST.is_file() else None,
+        "manifest_sha256": _file_sha256(MANIFEST) if MANIFEST.is_file() else None,
+    }
 
 
 def main() -> None:
@@ -51,7 +70,37 @@ def main() -> None:
 
     classes = [str(c) for c in checkpoint["classes"]]
 
-    dataset = datasets.ImageFolder(DATA, transform=transform)
+    ckpt_size = checkpoint.get("input_size")
+    input_size = (
+        (int(ckpt_size[0]), int(ckpt_size[1]))
+        if isinstance(ckpt_size, (list, tuple)) and len(ckpt_size) == 2
+        else DEFAULT_INPUT_SIZE
+    )
+    ckpt_norm = checkpoint.get("normalization")
+    norm_mean = (
+        [float(v) for v in ckpt_norm["mean"]]
+        if isinstance(ckpt_norm, dict)
+        and isinstance(ckpt_norm.get("mean"), (list, tuple))
+        and len(ckpt_norm["mean"]) == 3
+        else DEFAULT_MEAN
+    )
+    norm_std = (
+        [float(v) for v in ckpt_norm["std"]]
+        if isinstance(ckpt_norm, dict)
+        and isinstance(ckpt_norm.get("std"), (list, tuple))
+        and len(ckpt_norm["std"]) == 3
+        else DEFAULT_STD
+    )
+
+    eval_transform = transforms.Compose(
+        [
+            transforms.Resize(input_size),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=norm_mean, std=norm_std),
+        ]
+    )
+
+    dataset = datasets.ImageFolder(DATA, transform=eval_transform)
     if len(dataset) == 0:
         raise ValueError(f"Held-out test dataset at {DATA} contains zero images.")
     if dataset.classes != classes:
@@ -59,7 +108,8 @@ def main() -> None:
             f"Class-order mismatch. Dataset={dataset.classes}, checkpoint={classes}"
         )
 
-    loader = DataLoader(dataset, batch_size=32, shuffle=False, num_workers=0)
+    batch_size = 32
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
     model = models.efficientnet_b0(weights=None)
     model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, len(classes))
@@ -123,23 +173,42 @@ def main() -> None:
 
     REPORT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     summary = {
-        "weights": str(WEIGHTS),
-        "architecture": checkpoint.get("architecture", "efficientnet_b0"),
-        "classes": classes,
-        "samples_evaluated": sample_count,
-        "accuracy": round(accuracy, 4),
-        "macro": {
-            "precision": round(float(macro_p), 4),
-            "recall": round(float(macro_r), 4),
-            "f1": round(float(macro_f1), 4),
+        "evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "model": {
+            "weights_path": str(WEIGHTS),
+            "weights_sha256": _file_sha256(WEIGHTS),
+            "weights_size_bytes": WEIGHTS.stat().st_size,
+            "architecture": checkpoint.get("architecture", "efficientnet_b0"),
+            "best_epoch": checkpoint.get("best_epoch"),
+            "seed": checkpoint.get("seed"),
+            "classes": classes,
         },
-        "weighted": {
-            "precision": round(float(weighted_p), 4),
-            "recall": round(float(weighted_r), 4),
-            "f1": round(float(weighted_f1), 4),
+        "dataset_provenance": _load_provenance(),
+        "evaluation_configuration": {
+            "split": "test",
+            "test_dir": str(DATA),
+            "device": str(DEVICE),
+            "batch_size": batch_size,
+            "input_size": list(input_size),
+            "normalization": {"mean": norm_mean, "std": norm_std},
+        },
+        "samples_evaluated": sample_count,
+        "split_counts_from_checkpoint": checkpoint.get("split_counts"),
+        "overall_metrics": {
+            "accuracy": round(accuracy, 4),
+            "macro_precision": round(float(macro_p), 4),
+            "macro_recall": round(float(macro_r), 4),
+            "macro_f1": round(float(macro_f1), 4),
+            "weighted_precision": round(float(weighted_p), 4),
+            "weighted_recall": round(float(weighted_r), 4),
+            "weighted_f1": round(float(weighted_f1), 4),
         },
         "per_class": per_class_dict,
         "confusion_matrix": cm.tolist(),
+        "known_limitations": [
+            "Evaluates held-out apple freshness split only; generalize with independent phone-photo validation.",
+            "Apple-only classifier; does not cover other produce types.",
+        ],
     }
     REPORT_OUTPUT.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\nSaved evaluation report to: {REPORT_OUTPUT}")
