@@ -460,8 +460,6 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
     if height <= 0 or width <= 0:
         raise InvalidImageError("Uploaded image has invalid dimensions.")
 
-    # Pass a PIL RGB Image directly to Ultralytics YOLO (passing a numpy array assumes OpenCV BGR
-    # channel ordering, which would swap Red and Blue channels on RGB images).
     predict_kwargs: Dict[str, Any] = {
         "source": rgb_image,
         "imgsz": DEFECT_IMAGE_SIZE,
