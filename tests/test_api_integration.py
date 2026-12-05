@@ -60,6 +60,7 @@ def _start_express(port: int, extra_env: dict[str, str], client: httpx.Client) -
             "NODE_ENV": "production",
             "PORT": str(port),
             "GEMINI_API_KEY": "",
+            "GROQ_API_KEY": "",
             "ANALYSIS_PROVIDER": "gemini",
             "ML_API_URL": "http://127.0.0.1:18999",
         }
@@ -486,4 +487,117 @@ def test_express_gemini_fallback_and_end_to_end_grading(tmp_path: Path) -> None:
             _stop_process(uv_proc)
             _stop_process(express_proc)
             gemini_stub.shutdown()
+
+
+@requires_built_express
+def test_express_groq_validation_and_end_to_end_grading() -> None:
+    """Verify Groq Vision provider readiness, missing-key 503, and OpenAI-compatible grading."""
+    groq_stub_port = _free_port()
+    express_port = _free_port()
+    jpg = _make_image_bytes("JPEG")
+
+    stub_result = {
+        "success": True,
+        "ai_available": True,
+        "produce": "apple",
+        "quality_score": 91,
+        "grade": "A",
+        "ripeness": {"stage": "Ripe", "confidence": 0.94},
+        "defects": [],
+        "total_defect_area_percent": 0.0,
+        "recommendation": "Premium retail",
+        "model_confidence": 0.94,
+        "explanation": "Clean, ripe apple with no visible surface defects.",
+    }
+
+    class LocalGroqStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = {
+                "id": "chatcmpl-test-groq",
+                "object": "chat.completion",
+                "model": "qwen/qwen3.8-27b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(stub_result),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    # 1. Missing GROQ_API_KEY -> 503 AI_NOT_CONFIGURED
+    with httpx.Client(trust_env=False, timeout=10.0) as client:
+        proc_unconf = _start_express(
+            express_port,
+            {"ANALYSIS_PROVIDER": "groq", "GROQ_API_KEY": "YOUR_GROQ_API_KEY"},
+            client,
+        )
+        try:
+            base = f"http://127.0.0.1:{express_port}"
+            h = client.get(f"{base}/api/health")
+            assert h.status_code == 503
+            assert h.json()["provider"] == "groq"
+            assert h.json()["code"] == "AI_NOT_CONFIGURED"
+
+            r = client.post(
+                f"{base}/api/analyze",
+                files={"image": ("apple.jpg", jpg, "image/jpeg")},
+                data={"produce_type": "apple"},
+            )
+            assert r.status_code == 503
+            assert r.json()["error"] == "AI_NOT_CONFIGURED"
+        finally:
+            _stop_process(proc_unconf)
+
+    # 2. Configured GROQ_API_KEY -> 200 /api/health and 200 /api/analyze
+    groq_stub = HTTPServer(("127.0.0.1", groq_stub_port), LocalGroqStubHandler)
+    groq_thread = threading.Thread(target=groq_stub.serve_forever, daemon=True)
+    groq_thread.start()
+
+    with httpx.Client(trust_env=False, timeout=10.0) as client:
+        proc_ok = _start_express(
+            express_port,
+            {
+                "ANALYSIS_PROVIDER": "groq",
+                "GROQ_API_KEY": "gsk_test_local_stub_key",
+                "GROQ_MODEL": "qwen/qwen3.8-27b",
+                "GROQ_API_BASE_URL": f"http://127.0.0.1:{groq_stub_port}",
+            },
+            client,
+        )
+        try:
+            base = f"http://127.0.0.1:{express_port}"
+            h_ok = client.get(f"{base}/api/health")
+            assert h_ok.status_code == 200
+            assert h_ok.json()["provider"] == "groq"
+            assert h_ok.json()["ai_ready"] is True
+            assert h_ok.json()["model"] == "qwen/qwen3.8-27b"
+
+            r_ok = client.post(
+                f"{base}/api/analyze",
+                files={"image": ("apple.jpg", jpg, "image/jpeg")},
+                data={"produce_type": "apple"},
+            )
+            assert r_ok.status_code == 200
+            b_ok = r_ok.json()
+            assert b_ok["success"] is True
+            assert b_ok["provider"] == "groq"
+            assert b_ok["model"] == "qwen/qwen3.8-27b"
+            assert b_ok["grade"] == "A"
+            assert b_ok["quality_score"] == 91
+        finally:
+            _stop_process(proc_ok)
+            groq_stub.shutdown()
 

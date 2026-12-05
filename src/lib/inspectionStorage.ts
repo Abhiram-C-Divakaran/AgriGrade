@@ -702,6 +702,9 @@ export function formatProviderDisplay(
   modelVersion?: InspectionModelVersion,
 ): string {
   const normalized = (provider || '').trim().toLowerCase();
+  if (normalized === 'groq') {
+    return model ? `Groq (${model})` : 'Groq Vision';
+  }
   if (normalized === 'gemini') {
     return model ? `Gemini (${model})` : 'Gemini Vision';
   }

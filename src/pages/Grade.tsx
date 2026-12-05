@@ -98,6 +98,9 @@ function formatProduceName(name?: string, fallback?: string): string {
 
 function formatProviderLabel(result: AnalysisResult): string | null {
   const provider = result.provider?.toLowerCase();
+  if (provider === 'groq') {
+    return result.model ? `Groq (${result.model})` : 'Groq Vision';
+  }
   if (provider === 'gemini') {
     return result.model ? `Gemini (${result.model})` : 'Gemini Vision';
   }
@@ -119,6 +122,72 @@ function isValidImageFile(file: File): boolean {
   }
   const lowerName = file.name.toLowerCase();
   return VALID_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+}
+
+async function prepareImageForUpload(file: File, maxDimension = 768): Promise<File> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Image === 'undefined') {
+    return file;
+  }
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        URL.revokeObjectURL(objectUrl);
+
+        if (!width || !height) {
+          resolve(file);
+          return;
+        }
+
+        const longestSide = Math.max(width, height);
+        if (longestSide <= maxDimension && file.size <= 1024 * 1024) {
+          resolve(file);
+          return;
+        }
+
+        const scale = Math.min(1, maxDimension / longestSide);
+        const targetW = Math.max(1, Math.round(width * scale));
+        const targetH = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              resolve(file);
+              return;
+            }
+            const baseName = file.name.replace(/\.[^.]+$/, '') || 'produce';
+            resolve(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+          },
+          'image/jpeg',
+          0.85,
+        );
+      } catch {
+        resolve(file);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+
+    img.src = objectUrl;
+  });
 }
 
 export default function Grade() {
@@ -431,8 +500,9 @@ export default function Grade() {
     }, 800);
 
     try {
+      const uploadFile = await prepareImageForUpload(fileToUpload);
       const formData = new FormData();
-      formData.append('image', fileToUpload);
+      formData.append('image', uploadFile);
       formData.append('produce_type', selectedProduce.toLowerCase());
 
       const response = await fetch(`${API_BASE_URL}/api/analyze`, {
@@ -478,7 +548,7 @@ export default function Grade() {
           checkHealth();
           throw new Error(
             messageFromApi ||
-              'The analysis service is currently unavailable. Check backend configuration and try again.',
+            'The analysis service is currently unavailable. Check backend configuration and try again.',
           );
         }
 
@@ -654,7 +724,7 @@ export default function Grade() {
 
   const safeDefectArea =
     typeof result?.total_defect_area_percent === 'number' &&
-    Number.isFinite(result.total_defect_area_percent)
+      Number.isFinite(result.total_defect_area_percent)
       ? Math.max(0, Math.min(100, result.total_defect_area_percent))
       : null;
 
@@ -682,13 +752,17 @@ export default function Grade() {
         ? 'Fallback Active: Gemini'
         : serverHealth.provider === 'ml'
           ? 'AI Ready: ML Pipeline'
-          : 'AI Ready: Gemini'
+          : serverHealth.provider === 'groq'
+            ? 'AI Ready: Groq'
+            : 'AI Ready: Gemini'
       : serverHealth.state === 'degraded'
         ? serverHealth.provider === 'ml'
           ? 'ML Pipeline Not Ready'
-          : serverHealth.provider === 'gemini'
-            ? 'Gemini Not Ready'
-            : 'AI Provider Not Ready'
+          : serverHealth.provider === 'groq'
+            ? 'Groq Not Ready'
+            : serverHealth.provider === 'gemini'
+              ? 'Gemini Not Ready'
+              : 'AI Provider Not Ready'
         : serverHealth.state === 'offline'
           ? 'Backend Offline'
           : 'Checking Server...';
@@ -738,16 +812,14 @@ export default function Grade() {
       {/* Server Degraded / Offline Banner */}
       {(serverHealth.state === 'offline' || serverHealth.state === 'degraded') && (
         <div
-          className={`p-4 rounded-xl mb-6 flex items-start gap-3 border text-sm ${
-            serverHealth.state === 'offline'
-              ? 'bg-red-50 border-red-200 text-red-800'
-              : 'bg-amber-50 border-amber-200 text-amber-900'
-          }`}
+          className={`p-4 rounded-xl mb-6 flex items-start gap-3 border text-sm ${serverHealth.state === 'offline'
+            ? 'bg-red-50 border-red-200 text-red-800'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
         >
           <AlertTriangle
-            className={`w-5 h-5 flex-shrink-0 mt-0.5 ${
-              serverHealth.state === 'offline' ? 'text-red-500' : 'text-amber-600'
-            }`}
+            className={`w-5 h-5 flex-shrink-0 mt-0.5 ${serverHealth.state === 'offline' ? 'text-red-500' : 'text-amber-600'
+              }`}
           />
           <div className="flex-1">
             <h4 className="font-semibold">
@@ -804,11 +876,10 @@ export default function Grade() {
                   type="button"
                   key={p}
                   onClick={() => handleProduceSelect(p)}
-                  className={`bg-white border rounded-xl p-6 text-center transition-all group ${
-                    supportedByActiveMl
-                      ? 'border-slate-200 hover:border-emerald-500 hover:shadow-md'
-                      : 'border-slate-200/80 opacity-75 hover:border-amber-400 hover:shadow-sm'
-                  }`}
+                  className={`bg-white border rounded-xl p-6 text-center transition-all group ${supportedByActiveMl
+                    ? 'border-slate-200 hover:border-emerald-500 hover:shadow-md'
+                    : 'border-slate-200/80 opacity-75 hover:border-amber-400 hover:shadow-sm'
+                    }`}
                 >
                   <div className="w-12 h-12 bg-slate-50 rounded-full mx-auto mb-4 flex items-center justify-center group-hover:bg-emerald-50 transition-colors">
                     <LeafIcon name={p} />
@@ -818,11 +889,10 @@ export default function Grade() {
                   </span>
                   {isMlProvider && (
                     <span
-                      className={`inline-block mt-2 text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                        supportedByActiveMl
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-slate-100 text-slate-500'
-                      }`}
+                      className={`inline-block mt-2 text-[10px] font-semibold px-2 py-0.5 rounded-full ${supportedByActiveMl
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-slate-100 text-slate-500'
+                        }`}
                     >
                       {supportedByActiveMl ? 'ML Supported' : 'Gemini Only'}
                     </span>
@@ -864,9 +934,8 @@ export default function Grade() {
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            className={`bg-white border-2 border-dashed rounded-2xl p-8 sm:p-10 text-center relative transition-colors ${
-              isDragging ? 'border-emerald-500 bg-emerald-50/40' : 'border-slate-300'
-            }`}
+            className={`bg-white border-2 border-dashed rounded-2xl p-8 sm:p-10 text-center relative transition-colors ${isDragging ? 'border-emerald-500 bg-emerald-50/40' : 'border-slate-300'
+              }`}
           >
             {isCameraOpen ? (
               <div className="flex flex-col items-center">
@@ -985,28 +1054,24 @@ export default function Grade() {
           <h2 className="text-2xl font-bold text-slate-900 mb-4">{loadingStepText}</h2>
           <div className="max-w-md mx-auto space-y-3 text-slate-600 mb-8">
             <p
-              className={`flex items-center justify-center gap-2 ${
-                loadingStepText !== 'Uploading image...' ? 'text-emerald-700' : ''
-              }`}
+              className={`flex items-center justify-center gap-2 ${loadingStepText !== 'Uploading image...' ? 'text-emerald-700' : ''
+                }`}
             >
               <CheckCircle
-                className={`w-4 h-4 ${
-                  loadingStepText !== 'Uploading image...' ? 'text-emerald-500' : 'text-slate-300'
-                }`}
+                className={`w-4 h-4 ${loadingStepText !== 'Uploading image...' ? 'text-emerald-500' : 'text-slate-300'
+                  }`}
               />
               Uploading image to backend
             </p>
             <p
-              className={`flex items-center justify-center gap-2 ${
-                loadingStepText === 'Analyzing produce quality...' ? 'text-emerald-700' : ''
-              }`}
+              className={`flex items-center justify-center gap-2 ${loadingStepText === 'Analyzing produce quality...' ? 'text-emerald-700' : ''
+                }`}
             >
               <CheckCircle
-                className={`w-4 h-4 ${
-                  loadingStepText === 'Analyzing produce quality...'
-                    ? 'text-emerald-500'
-                    : 'text-slate-300'
-                }`}
+                className={`w-4 h-4 ${loadingStepText === 'Analyzing produce quality...'
+                  ? 'text-emerald-500'
+                  : 'text-slate-300'
+                  }`}
               />
               Inspecting ripeness, freshness & defects
             </p>
@@ -1078,11 +1143,10 @@ export default function Grade() {
             <>
               {saveNotice && (
                 <div
-                  className={`p-3.5 rounded-xl mb-6 flex flex-wrap items-center justify-between gap-3 border text-sm print:hidden ${
-                    saveNotice.status === 'saved'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-amber-50 border-amber-200 text-amber-900'
-                  }`}
+                  className={`p-3.5 rounded-xl mb-6 flex flex-wrap items-center justify-between gap-3 border text-sm print:hidden ${saveNotice.status === 'saved'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
                 >
                   <div className="flex items-center gap-2.5">
                     {saveNotice.status === 'saved' ? (
@@ -1166,15 +1230,14 @@ export default function Grade() {
                   <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 flex flex-col items-center justify-center text-center">
                     <div className="text-slate-500 font-medium mb-2">Overall Quality Grade</div>
                     <div
-                      className={`text-6xl font-black mb-2 ${
-                        result.grade === 'A'
-                          ? 'text-emerald-600'
-                          : result.grade === 'B'
-                            ? 'text-blue-600'
-                            : result.grade === 'C'
-                              ? 'text-amber-500'
-                              : 'text-red-600'
-                      }`}
+                      className={`text-6xl font-black mb-2 ${result.grade === 'A'
+                        ? 'text-emerald-600'
+                        : result.grade === 'B'
+                          ? 'text-blue-600'
+                          : result.grade === 'C'
+                            ? 'text-amber-500'
+                            : 'text-red-600'
+                        }`}
                     >
                       {result.grade || 'N/A'}
                     </div>
@@ -1185,15 +1248,14 @@ export default function Grade() {
                     {safeQualityScore !== null && (
                       <div className="w-full bg-slate-100 rounded-full h-2.5 mb-6">
                         <div
-                          className={`h-2.5 rounded-full ${
-                            safeQualityScore >= 90
-                              ? 'bg-emerald-500'
-                              : safeQualityScore >= 75
-                                ? 'bg-blue-500'
-                                : safeQualityScore >= 55
-                                  ? 'bg-amber-500'
-                                  : 'bg-red-500'
-                          }`}
+                          className={`h-2.5 rounded-full ${safeQualityScore >= 90
+                            ? 'bg-emerald-500'
+                            : safeQualityScore >= 75
+                              ? 'bg-blue-500'
+                              : safeQualityScore >= 55
+                                ? 'bg-amber-500'
+                                : 'bg-red-500'
+                            }`}
                           style={{ width: `${safeQualityScore}%` }}
                         ></div>
                       </div>
@@ -1227,11 +1289,10 @@ export default function Grade() {
                               Freshness / Ripeness
                             </span>
                             <span
-                              className={`text-sm font-bold ${
-                                result.ripeness.stage.toLowerCase() === 'decayed'
-                                  ? 'text-red-600'
-                                  : 'text-slate-900'
-                              }`}
+                              className={`text-sm font-bold ${result.ripeness.stage.toLowerCase() === 'decayed'
+                                ? 'text-red-600'
+                                : 'text-slate-900'
+                                }`}
                             >
                               {result.ripeness.stage}
                             </span>
@@ -1252,22 +1313,20 @@ export default function Grade() {
                               Affected Surface Area
                             </span>
                             <span
-                              className={`text-sm font-bold ${
-                                safeDefectArea > 15 ? 'text-red-600' : 'text-slate-900'
-                              }`}
+                              className={`text-sm font-bold ${safeDefectArea > 15 ? 'text-red-600' : 'text-slate-900'
+                                }`}
                             >
                               {safeDefectArea.toFixed(1)}%
                             </span>
                           </div>
                           <div className="w-full bg-slate-100 rounded-full h-1.5">
                             <div
-                              className={`h-1.5 rounded-full ${
-                                safeDefectArea > 20
-                                  ? 'bg-red-500'
-                                  : safeDefectArea > 5
-                                    ? 'bg-amber-500'
-                                    : 'bg-emerald-500'
-                              }`}
+                              className={`h-1.5 rounded-full ${safeDefectArea > 20
+                                ? 'bg-red-500'
+                                : safeDefectArea > 5
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
+                                }`}
                               style={{ width: `${safeDefectArea}%` }}
                             ></div>
                           </div>
@@ -1315,12 +1374,12 @@ export default function Grade() {
                           const severity = defect.severity || 'low';
                           const areaText =
                             typeof defect.affected_area_percent === 'number' &&
-                            Number.isFinite(defect.affected_area_percent)
+                              Number.isFinite(defect.affected_area_percent)
                               ? `Area: ${defect.affected_area_percent.toFixed(1)}%`
                               : null;
                           const confText =
                             typeof defect.confidence === 'number' &&
-                            Number.isFinite(defect.confidence)
+                              Number.isFinite(defect.confidence)
                               ? `Conf: ${(defect.confidence * 100).toFixed(0)}%`
                               : null;
                           const metaText = [areaText, confText].filter(Boolean).join(' | ');
@@ -1328,48 +1387,44 @@ export default function Grade() {
                           return (
                             <div
                               key={i}
-                              className={`flex items-start justify-between p-3 border rounded-lg ${
-                                severity === 'high'
-                                  ? 'bg-red-50 border-red-100'
-                                  : severity === 'medium'
-                                    ? 'bg-amber-50 border-amber-100'
-                                    : 'bg-yellow-50 border-yellow-100'
-                              }`}
+                              className={`flex items-start justify-between p-3 border rounded-lg ${severity === 'high'
+                                ? 'bg-red-50 border-red-100'
+                                : severity === 'medium'
+                                  ? 'bg-amber-50 border-amber-100'
+                                  : 'bg-yellow-50 border-yellow-100'
+                                }`}
                             >
                               <div>
                                 <div
-                                  className={`font-semibold capitalize ${
-                                    severity === 'high'
-                                      ? 'text-red-900'
-                                      : severity === 'medium'
-                                        ? 'text-amber-900'
-                                        : 'text-yellow-900'
-                                  }`}
+                                  className={`font-semibold capitalize ${severity === 'high'
+                                    ? 'text-red-900'
+                                    : severity === 'medium'
+                                      ? 'text-amber-900'
+                                      : 'text-yellow-900'
+                                    }`}
                                 >
                                   {(defect.type || 'Unknown defect').replace(/_/g, ' ')}
                                 </div>
                                 {metaText && (
                                   <div
-                                    className={`text-xs ${
-                                      severity === 'high'
-                                        ? 'text-red-700'
-                                        : severity === 'medium'
-                                          ? 'text-amber-700'
-                                          : 'text-yellow-700'
-                                    }`}
+                                    className={`text-xs ${severity === 'high'
+                                      ? 'text-red-700'
+                                      : severity === 'medium'
+                                        ? 'text-amber-700'
+                                        : 'text-yellow-700'
+                                      }`}
                                   >
                                     {metaText}
                                   </div>
                                 )}
                               </div>
                               <div
-                                className={`px-2 py-0.5 text-[10px] uppercase font-bold rounded-full ${
-                                  severity === 'high'
-                                    ? 'bg-red-200 text-red-800'
-                                    : severity === 'medium'
-                                      ? 'bg-amber-200 text-amber-800'
-                                      : 'bg-yellow-200 text-yellow-800'
-                                }`}
+                                className={`px-2 py-0.5 text-[10px] uppercase font-bold rounded-full ${severity === 'high'
+                                  ? 'bg-red-200 text-red-800'
+                                  : severity === 'medium'
+                                    ? 'bg-amber-200 text-amber-800'
+                                    : 'bg-yellow-200 text-yellow-800'
+                                  }`}
                               >
                                 {severity}
                               </div>
