@@ -185,13 +185,14 @@ python -m pytest tests/ -v
 - `npm run lint` (`tsc --noEmit`): **PASS** (0 errors)
 - `npm run build` (`vite build` + `esbuild server.ts`): **PASS**
 - `npm run test:frontend` (`tests/frontend.test.tsx`): **PASS** (6/6 groups — `localStorage` persistence, duplicate guard, corrupted storage recovery, filtering, Dashboard 5-grade & 7-day analytics, RFC 4180 CSV export, all 6 routes, 404 fallback, and responsive navigation)
-- `python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v` (lightweight CI suite): **PASS — 82 passed, 0 failed, 0 skipped**:
+- `python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v` (lightweight CI suite): **PASS — 88 passed, 0 failed, 0 skipped**:
   - `tests/test_scoring.py` (31 passed): grade thresholds, score bounds, mold/rot/freshness caps, malformed inputs
   - `tests/test_training_validation.py` (11 passed): split separation, `apple_defects.yaml` mapping, polygon/normalized-coord label checks, freshness & defect dataset audit scripts, source provenance & manifest generation (`apple_freshness_provenance.json`, `apple_defects_provenance.json`), Labelme conversion, and real-world validator readiness guards
   - `tests/test_phase3_dataset_pipeline.py` (20 passed): dataset source discovery, licensed & custom phone-photo importers, image validation & combined rejection reports, SHA-256 & pure-NumPy 64-bit pHash deduplication with exact/near review-status preservation, cross-split & `real_world_test` leakage detection, freshness & defect label normalization, conflicting duplicate label detection & manual-review queue, cluster-atomic & `--group-by-source` leakage-free splitting + reproducible `train`/`val`/`test` CSV manifests (`split_dataset.py`), YOLO annotation validation & Pillow QA previews, conservative PR #3 threshold guardrails, class-imbalance & source-split reporting (`dataset_report.py`), and full 8-step `prepare_all_data.py` readiness gate (positive & negative failure cases)
+  - `tests/test_phase4_defect_readiness.py` (6 passed): CVAT/COCO 1.0 polygon conversion (staging + processed), strict bbox-only & Labelme rectangle anti-fabrication rejection, `annotation_type` source distinction, itemized 9-class defect acquisition plan generation, `train_defects.py` mandatory readiness-gate enforcement & provenance report (config, dataset version, SHA-256), and dual-model segmentation mask polygon (`mask_polygon` / `apple_mask_polygon`) API contract
   - `tests/test_ml_api.py` (15 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), freshness classification pipeline, multi-class defect segmentation & mask resizing, overlapping-mask union area, and PIL RGB / `imgsz=640` Ultralytics regression check
-  - `tests/test_api_integration.py` (5 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini/Groq keys (`503`), isolated missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, opt-in `ML_FALLBACK_TO_GEMINI`, and Groq Vision OpenAI-compatible grading
-- `python -m pytest tests/ -v -rs` (complete suite including real-checkpoint integration tests): **83 passed, 0 failed, 2 skipped**:
+  - `tests/test_api_integration.py` (5 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini/Groq keys (`503`), isolated missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization (including segmentation polygon pass-through), opt-in `ML_FALLBACK_TO_GEMINI`, and Groq Vision OpenAI-compatible grading
+- `python -m pytest tests/ -v -rs` (complete suite including real-checkpoint integration tests): **89 passed, 0 failed, 2 skipped**:
   - `tests/test_real_models_integration.py` (1 passed, 2 skipped): **PASS** on real local `models/apple_freshness_best.pt` loading, unmocked `classify_freshness()` inference on a held-out test apple image, and honest HTTP `503` partial-readiness verification; **2 skipped** for full dual-model `/api/analyze` readiness because `models/apple_defects_best.pt` and `ultralytics` are not yet present.
 
 > **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and local test servers. `tests/test_real_models_integration.py` executes real unmocked PyTorch inference against the locally trained `models/apple_freshness_best.pt` checkpoint; full dual-model Apple ML grading (`/api/analyze`) remains gated (`503`) until a genuinely trained `models/apple_defects_best.pt` segmentation checkpoint is also available.
@@ -333,13 +334,14 @@ python training/normalize_labels.py
 python training/split_dataset.py --task all --seed 42
 python training/validate_annotations.py --dataset data/processed/apple_defects
 python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
+python training/defect_acquisition_plan.py
 python training/dataset_report.py
 
 # 4. Run the conservative end-to-end readiness gate (exits 3 until all mandatory checks pass)
 python training/prepare_all_data.py
 ```
 
-`split_dataset.py` also generates deterministic per-split manifests (`data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv`) alongside `data/processed/`. Only proceed to final production training once `prepare_all_data.py` reports `DATASET READY FOR TRAINING: YES`. For troubleshooting common blockers (missing license metadata, ambiguous labels, duplicate reviews, or missing class-0 `apple` polygons), see [data/README.md](data/README.md#common-troubleshooting).
+For CVAT (COCO 1.0 JSON) or Labelme polygon annotations, use `python training/convert_coco_to_yolo_seg.py --mode staging` or `python training/convert_labelme_to_yolo_seg.py --mode staging` (both reject bounding-box-only files and missing class-0 `apple` polygons). `split_dataset.py` also generates deterministic per-split manifests (`data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv`) alongside `data/processed/`. Only proceed to final production training once `prepare_all_data.py` reports `DATASET READY FOR TRAINING: YES` (`train_defects.py` enforces this gate automatically). For troubleshooting common blockers (missing license metadata, ambiguous labels, duplicate reviews, or missing class-0 `apple` polygons), see [data/README.md](data/README.md#common-troubleshooting).
 
 ### Model Training & Held-Out Evaluation Commands
 

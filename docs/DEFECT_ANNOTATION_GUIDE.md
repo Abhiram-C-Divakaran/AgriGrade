@@ -64,11 +64,25 @@ Coordinates must be normalized to 0..1 and each polygon needs at least three poi
 ## Conversion & QA commands
 
 ```bash
-# Convert Labelme polygon JSON annotations into normalized train/val/test YOLO splits
+# Convert CVAT / COCO 1.0 polygon JSON export into Phase 3 staging (or --mode processed for direct YOLO splits)
+python training/convert_coco_to_yolo_seg.py \
+  --coco-json path/to/instances_default.json \
+  --images-dir path/to/images \
+  --source-name cvat_apple_defects \
+  --source-url local_capture \
+  --license "user-owned" \
+  --mode staging
+
+# Convert Labelme polygon JSON annotations into Phase 3 staging (or --mode processed)
 python training/convert_labelme_to_yolo_seg.py \
   --input-dir path/to/labelme_annotated_apples \
+  --mode staging \
   --source-name "AgriGrade Manual Polygon Set" \
+  --url local_capture \
   --license "CC BY 4.0"
+
+# Audit exact per-class polygon deficits and generate acquisition priorities
+python training/defect_acquisition_plan.py
 
 # Validate YAML class mapping, image-label pairing, orphan labels, coordinates, and class-0 apple polygons
 python training/validate_annotations.py --dataset data/processed/apple_defects
@@ -76,6 +90,8 @@ python training/validate_annotations.py --dataset data/processed/apple_defects
 # Render color-coded polygon previews to artifacts/annotation_previews/ for manual visual QA
 python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
 ```
+
+> **Strict Anti-Fabrication Policy:** Never convert image-level classification labels or rectangular bounding boxes into segmentation polygons. Both `convert_coco_to_yolo_seg.py` and `convert_labelme_to_yolo_seg.py` automatically reject bbox-only annotations and images missing class `0` (`apple`).
 
 ## Common annotation QA errors & fixes
 

@@ -293,8 +293,10 @@ def test_express_upstream_contract_and_error_sanitization() -> None:
                             "severity": "medium",
                             "affected_area_percent": 4.2,
                             "bbox": [100, 120, 350, 380],
+                            "mask_polygon": [[100, 120], [350, 120], [350, 380], [100, 380]],
                         }
                     ],
+                    "apple_mask_polygon": [[50, 50], [950, 50], [950, 950], [50, 950]],
                     "total_defect_area_percent": 4.2,
                     "recommendation": "Normal retail",
                     "model_confidence": 0.875,
@@ -342,6 +344,8 @@ def test_express_upstream_contract_and_error_sanitization() -> None:
             assert body["provider"] == "ml"
             assert body["quality_score"] == 87
             assert body["grade"] == "B"
+            assert body["apple_mask_polygon"] == [[50, 50], [950, 50], [950, 950], [50, 950]]
+            assert body["defects"][0]["mask_polygon"] == [[100, 120], [350, 120], [350, 380], [100, 380]]
 
             behavior["mode"] = "invalid_json"
             r_bad = client.post(

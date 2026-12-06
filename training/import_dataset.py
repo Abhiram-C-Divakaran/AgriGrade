@@ -36,6 +36,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--license", required=True)
     parser.add_argument("--license-url", default="")
     parser.add_argument("--classes", default="")
+    parser.add_argument(
+        "--annotation-type",
+        default="",
+        choices=["", "classification_only", "bbox_only", "polygon_segmentation", "unlabeled_raw"],
+        help="Explicitly record whether source provides classification_only, bbox_only, polygon_segmentation, or unlabeled_raw data.",
+    )
     parser.add_argument("--notes", default="")
     parser.add_argument("--split", default="", choices=["", "train", "val", "test"])
     parser.add_argument("--minimum-size", type=int, default=128)
@@ -53,6 +59,7 @@ def import_external_dataset(
     notes: str = "",
     split: str = "",
     minimum_size: int = 128,
+    annotation_type: str = "",
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -73,6 +80,8 @@ def import_external_dataset(
     rejection_rows: list[dict[str, str]] = []
     discovered = 0
     usable = 0
+    staged_polygon_labels = 0
+    non_segmentation_source = annotation_type in {"classification_only", "bbox_only"}
 
     for path in iter_candidate_files(source):
         discovered += 1
@@ -110,20 +119,29 @@ def import_external_dataset(
             freshness_label = parent_label
             annotation_status = "needs_review"
         elif task == "defects":
-            # Stage matching YOLO polygon label (.txt) if present beside the image or in a sibling labels/ folder.
-            label_candidates = [
-                path.with_suffix(".txt"),
-                path.parent / "labels" / f"{path.stem}.txt",
-                path.parent.parent / "labels" / f"{path.stem}.txt",
-            ]
-            matched_label = next((c for c in label_candidates if c.is_file()), None)
-            if matched_label is not None:
-                staged_labels_dir = staging_root / "labels"
-                staged_labels_dir.mkdir(parents=True, exist_ok=True)
-                staged_lbl = staged_labels_dir / f"{image_id}.txt"
-                if not staged_lbl.exists():
-                    shutil.copy2(matched_label, staged_lbl)
-                annotation_status = "annotated"
+            # Anti-fabrication guard: never stage classification-only or bbox-only files as polygon masks.
+            if not non_segmentation_source:
+                label_candidates = [
+                    path.with_suffix(".txt"),
+                    path.parent / "labels" / f"{path.stem}.txt",
+                    path.parent.parent / "labels" / f"{path.stem}.txt",
+                ]
+                matched_label = next((c for c in label_candidates if c.is_file()), None)
+                if matched_label is not None:
+                    staged_labels_dir = staging_root / "labels"
+                    staged_labels_dir.mkdir(parents=True, exist_ok=True)
+                    staged_lbl = staged_labels_dir / f"{image_id}.txt"
+                    if not staged_lbl.exists():
+                        shutil.copy2(matched_label, staged_lbl)
+                    annotation_status = "annotated"
+                    staged_polygon_labels += 1
+
+        row_notes = notes
+        if task == "defects" and non_segmentation_source:
+            guard_note = (
+                f"Imported as raw RGB pool ({annotation_type}); requires manual polygon annotation in Labelme/CVAT."
+            )
+            row_notes = f"{notes} | {guard_note}".strip(" |")
 
         rows.append(
             {
@@ -147,7 +165,7 @@ def import_external_dataset(
                 "is_augmented": "false",
                 "parent_image_id": "",
                 "rejection_reason": "",
-                "notes": notes,
+                "notes": row_notes,
             }
         )
         usable += 1
@@ -157,6 +175,15 @@ def import_external_dataset(
 
     rejections_report = resolved_manifest_dir / f"rejections_{name}.csv"
     write_csv(rejections_report, rejection_rows, ["path", "reason", "source_dataset"])
+
+    resolved_annotation_type = annotation_type.strip()
+    if not resolved_annotation_type:
+        if task == "freshness":
+            resolved_annotation_type = "classification_only"
+        elif staged_polygon_labels > 0:
+            resolved_annotation_type = "polygon_segmentation"
+        else:
+            resolved_annotation_type = "unlabeled_raw"
 
     upsert_source_registry(
         {
@@ -169,6 +196,7 @@ def import_external_dataset(
             "original_image_count": str(discovered),
             "usable_image_count": str(usable),
             "classes_available": classes,
+            "annotation_type": resolved_annotation_type,
             "notes": notes,
         },
         manifest_dir=resolved_manifest_dir,
@@ -177,8 +205,10 @@ def import_external_dataset(
     return {
         "dataset_name": name,
         "task": task,
+        "annotation_type": resolved_annotation_type,
         "discovered": discovered,
         "usable": usable,
+        "staged_polygon_labels": staged_polygon_labels,
         "rejected": discovered - usable,
         "staging_path": str(staging_root),
         "rejections_report": str(rejections_report),
@@ -199,6 +229,7 @@ def main() -> None:
         notes=args.notes,
         split=args.split,
         minimum_size=args.minimum_size,
+        annotation_type=args.annotation_type,
         data_dir=DATA_DIR,
         manifest_dir=MANIFEST_DIR,
     )

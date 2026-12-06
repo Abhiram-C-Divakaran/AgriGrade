@@ -70,6 +70,13 @@ MASTER_FIELDS = [
     "notes",
 ]
 
+ANNOTATION_TYPES = (
+    "classification_only",
+    "bbox_only",
+    "polygon_segmentation",
+    "unlabeled_raw",
+)
+
 SOURCE_FIELDS = [
     "dataset_name",
     "task",
@@ -80,6 +87,7 @@ SOURCE_FIELDS = [
     "original_image_count",
     "usable_image_count",
     "classes_available",
+    "annotation_type",
     "notes",
 ]
 

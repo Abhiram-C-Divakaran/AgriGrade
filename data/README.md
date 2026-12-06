@@ -40,7 +40,9 @@ No single public open-license dataset directly provides all 4 AgriGrade freshnes
 | **Good and bad classification of apple** (Mandal & Sarkar, 2025) | Mendeley Data — DOI `10.17632/n2gsjb3vk3.1` (`https://data.mendeley.com/datasets/n2gsjb3vk3/1`) | **CC BY 4.0** | `Good` (blemish-free) vs `Bad` (bruised, cut, cracked, discolored, rotten) | Image-level labels only; requires manual polygon annotation for YOLO segmentation. |
 | **Mendeley "apple" defect dataset** (2025) | Mendeley Data — DOI `10.17632/zwy59mxryb.1` (`https://data.mendeley.com/datasets/zwy59mxryb/1`) | **CC BY 4.0** | Image-level classes: healthy, insect damage, rot, bruising, cracks, lesions, black spots, wrinkles | **Classification only (no polygon masks).** Requires manual Labelme/CVAT polygon annotation before YOLO segmentation training. |
 | **FruitVision** (Bijoy et al., *Data in Brief* 2025) | Mendeley Data — DOI `10.17632/xkbjx8959c.2` (`https://data.mendeley.com/datasets/xkbjx8959c/2`) | **CC BY-NC-ND 4.0** | Original `Fresh`, `Rotten`, and `Formalin-mixed` apples | Non-commercial / NoDerivatives license (`CC BY-NC-ND 4.0`); excluded from CC BY 4.0 training corpus. |
-| **MinneApple** (University of Minnesota) | GitHub (`https://github.com/nicolaihaeni/MinneApple`) / HF `Project-AgML/apple_segmentation_minnesota` | **MIT** | Orchard apple instance segmentation masks (`apple` class only) | Orchard context with **zero post-harvest defect classes**. |
+| **MinneApple** (University of Minnesota) | GitHub (`https://github.com/nicolaihaeni/MinneApple`) / HF `Project-AgML/apple_segmentation_minnesota` | **MIT** | Orchard apple instance segmentation masks (`apple` class only) | Orchard context with **zero post-harvest defect classes** (`annotation_type=polygon_segmentation` for `apple` only). |
+| **Roboflow Apple Defects Detection** (`appledefectdetection` / `appledefectsdetection`) | Roboflow Universe (`https://universe.roboflow.com/appledefectdetection/apple-defects-yafjq`) | **MIT / CC BY 4.0** (verify per export) | Bounding-box detection labels (`bbox_only`) | **Bounding boxes only — never convert boxes into synthetic polygon masks.** Use only as raw RGB imagery for manual polygon tracing in CVAT/Labelme. |
+| **CIDIS Apple Defects Dataset** (ICPRS 2024) | GitHub (`https://github.com/cidis-vision/apple-defects`) | **Unspecified** (no `LICENSE` file in repository) | Visible + 660 nm masks for `rot`, `bruise`, `spot` only | **Excluded until an explicit SPDX license is published**; also lacks class-0 `apple` foreground masks and 5 required defect classes (`mold`, `cut`, `crack`, `discoloration`, `pest_damage`). |
 
 > **Public Defect Segmentation Annotation Gap:** Exhaustive verification across Hugging Face, GitHub, Zenodo, and Mendeley Data confirmed that **no public open-license dataset provides normalized polygon or pixel masks for all 9 required AgriGrade defect classes** (`apple`, `rot`, `mold`, `bruise`, `dark_spot`, `cut`, `crack`, `discoloration`, `pest_damage`). AgriGrade intentionally refuses to fabricate masks or convert image-level classification labels into fake segmentation masks.
 
@@ -63,7 +65,7 @@ python training/import_dataset.py \
   --classes "fresh,ripe,overripe,decayed"
 ```
 
-Use `--task defects` for defect segmentation image sources.
+Use `--task defects --annotation-type classification_only` (or `bbox_only`) when importing unannotated public RGB pools so AgriGrade stages raw images with `annotation_status="unlabeled"` and never mistakes classification or bounding-box files for polygon masks.
 
 ### B. Import Custom Smartphone Photos (Never Auto-Labeled)
 
@@ -133,14 +135,36 @@ Required 9-class mapping in `training/apple_defects.yaml`:
 
 Every labeled image **must** include at least one `0: apple` foreground polygon plus polygons for every visible defect (`1..8`). See [docs/DEFECT_ANNOTATION_GUIDE.md](../docs/DEFECT_ANNOTATION_GUIDE.md).
 
-### Convert Labelme Polygons to Normalized YOLO Segmentation Splits
+### Convert CVAT (COCO 1.0 JSON) or Labelme Polygons into Phase 3 Staging / YOLO Splits
 
 ```bash
+# Option A: CVAT / COCO 1.0 polygon JSON export -> Phase 3 staging + master manifest
+python training/convert_coco_to_yolo_seg.py \
+  --coco-json path/to/cvat_export/instances_default.json \
+  --images-dir path/to/cvat_images \
+  --source-name cvat_apple_batch_1 \
+  --source-url https://example.org/cvat-batch-1 \
+  --license "CC BY 4.0" \
+  --mode staging
+
+# Option B: Labelme polygon JSON annotations -> Phase 3 staging (or --mode processed for direct splits)
 python training/convert_labelme_to_yolo_seg.py \
   --input-dir path/to/labelme_annotated_apples \
-  --source-name "AgriGrade Manual Polygon Set" \
-  --license "CC BY 4.0"
+  --mode staging \
+  --source-name labelme_apple_batch_1 \
+  --url local_capture \
+  --license "user-owned"
 ```
+
+Both converters enforce strict anti-fabrication checks: bounding-box-only entries (`segmentation: []`, RLE dicts, or Labelme `shape_type="rectangle"`) and images missing a foreground `0: apple` polygon are rejected automatically.
+
+### Audit Missing Defect Classes & Generate Acquisition Plan
+
+```bash
+python training/defect_acquisition_plan.py
+```
+
+Writes itemized per-class deficits, priority tiers (`P0_CRITICAL` / `P1_HIGH` / `P2_MEDIUM`), and verified RGB source pools to `artifacts/defect_acquisition_plan.json` and `artifacts/defect_acquisition_plan.md`.
 
 ### Validate Segmentation Annotations & Generate Visual QA Previews
 

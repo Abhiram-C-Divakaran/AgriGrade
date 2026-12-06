@@ -114,6 +114,7 @@ type DefectResult = {
   severity: Severity;
   affected_area_percent: number;
   bbox?: [number, number, number, number];
+  mask_polygon?: [number, number][];
 };
 
 type ModelVersionInfo = {
@@ -141,6 +142,7 @@ type AnalysisResult = {
   model_confidence: number;
   explanation: string;
   model_version?: ModelVersionInfo;
+  apple_mask_polygon?: [number, number][];
   fallback_used?: boolean;
   fallback_reason?: string;
 };
@@ -233,6 +235,24 @@ function normalizeRipenessStage(value: unknown): string {
   return normalized;
 }
 
+function parseNormalizedPolygon(raw: unknown, field: string): [number, number][] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.length < 3) {
+    throw new Error(`Invalid model response: ${field} must contain at least three [x, y] points.`);
+  }
+  const points: [number, number][] = raw.map((pt, idx) => {
+    if (!Array.isArray(pt) || pt.length !== 2) {
+      throw new Error(`Invalid model response: ${field}[${idx}] must be an [x, y] pair.`);
+    }
+    const [x, y] = pt;
+    if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y)) {
+      throw new Error(`Invalid model response: ${field}[${idx}] must contain finite numeric coordinates.`);
+    }
+    return [Math.max(0, Math.min(1000, x)), Math.max(0, Math.min(1000, y))];
+  });
+  return points;
+}
+
 function validateModelResult(
   raw: unknown,
   meta: { provider: AnalysisProviderName; model: string; fallbackProduce: string },
@@ -298,12 +318,15 @@ function validateModelResult(
       bbox = coordinates as [number, number, number, number];
     }
 
+    const maskPolygon = parseNormalizedPolygon(item.mask_polygon, `defects[${index}].mask_polygon`);
+
     return {
       type,
       confidence,
       severity: severity as Severity,
       affected_area_percent: affectedAreaPercent,
       ...(bbox ? { bbox } : {}),
+      ...(maskPolygon ? { mask_polygon: maskPolygon } : {}),
     };
   });
 
@@ -345,6 +368,8 @@ function validateModelResult(
     }
   }
 
+  const appleMaskPolygon = parseNormalizedPolygon(raw.apple_mask_polygon, "apple_mask_polygon");
+
   return {
     success: true,
     ai_available: true,
@@ -363,6 +388,7 @@ function validateModelResult(
     model_confidence: modelConfidence,
     explanation,
     ...(modelVersion ? { model_version: modelVersion } : {}),
+    ...(appleMaskPolygon ? { apple_mask_polygon: appleMaskPolygon } : {}),
   };
 }
 

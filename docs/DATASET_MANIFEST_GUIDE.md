@@ -35,7 +35,7 @@ One row per imported image (external licensed dataset or custom smartphone photo
 
 Every `source_dataset` referenced in `apple_dataset_manifest.csv` must have a row here with non-empty `source_url` and `license`:
 
-`dataset_name`, `task`, `source_url`, `license`, `license_url`, `download_date`, `original_image_count`, `usable_image_count`, `classes_available`, `notes`.
+`dataset_name`, `task`, `source_url`, `license`, `license_url`, `download_date`, `original_image_count`, `usable_image_count`, `classes_available`, `annotation_type` (`classification_only`, `bbox_only`, `polygon_segmentation`, or `unlabeled_raw`), `notes`.
 
 ### `data/manifests/dataset_version.json` & `data/VERSION`
 
@@ -59,5 +59,6 @@ Tracks the current dataset release tag (`apple-dataset-v0.1`), split random seed
 | `artifacts/annotation_validation_report.csv` | `validate_annotations.py` | Per-image YOLO polygon validation log (missing/orphan labels, class IDs, `[0,1]` bounds, class-0 `apple` polygon) |
 | `artifacts/annotation_validation_summary.json` | `validate_annotations.py` | Machine-readable annotation QA summary and 9-class polygon instance counts |
 | `artifacts/annotation_previews/*.jpg` | `preview_annotations.py` | Color-coded polygon QA overlay images rendered with Pillow |
-| `artifacts/dataset_report.json` & `.csv` | `dataset_report.py` | Overall class distribution, imbalance ratio, split counts, duplicate counts, and real-world test size |
+| `artifacts/dataset_report.json` & `.csv` | `dataset_report.py` | Overall class distribution, imbalance ratio, source-split coverage, split counts, duplicate counts, and real-world test size |
+| `artifacts/defect_acquisition_plan.json` & `.md` | `defect_acquisition_plan.py` | Itemized 9-class polygon deficits, capture/annotation priorities, and audited public RGB pools |
 | `artifacts/dataset_readiness_report.json` | `prepare_all_data.py` | Final Go/No-Go training readiness verdict and itemized blocker list |

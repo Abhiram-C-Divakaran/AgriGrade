@@ -169,6 +169,35 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _load_dataset_version() -> Dict[str, Any]:
+    version_file = ROOT / "data" / "VERSION"
+    version_json = ROOT / "data" / "manifests" / "dataset_version.json"
+    version_tag = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else None
+    meta: Dict[str, Any] = {}
+    if version_json.is_file():
+        try:
+            loaded = json.loads(version_json.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    return {
+        "version_tag": version_tag or meta.get("version"),
+        "dataset_version_json": meta,
+    }
+
+
+def _collect_visualization_artifacts(save_dir: Path) -> list[str]:
+    if not save_dir.is_dir():
+        return []
+    artifacts = sorted(
+        str(p)
+        for p in save_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
+    )
+    return artifacts
+
+
 def _load_provenance(data_root: Path) -> Dict[str, Any]:
     if PROVENANCE.is_file():
         try:
@@ -227,6 +256,10 @@ def evaluate_model(
         "test": len(list_images(data_root / "images" / "test")),
     }
 
+    save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
+    save_dir.mkdir(parents=True, exist_ok=True)
+    visualization_artifacts = _collect_visualization_artifacts(save_dir)
+
     summary: Dict[str, Any] = {
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "model": {
@@ -236,6 +269,7 @@ def evaluate_model(
             "architecture": "yolo11-seg",
             "classes": names,
         },
+        "dataset_version": _load_dataset_version(),
         "dataset_provenance": _load_provenance(data_root),
         "evaluation_configuration": {
             "split": split,
@@ -259,6 +293,7 @@ def evaluate_model(
             "per_class": _extract_per_class_metrics(seg_group, names),
         },
         "confusion_matrix": confusion_matrix_list,
+        "visualization_artifacts": visualization_artifacts,
         "known_limitations": [
             "Evaluates held-out apple defect segmentation split only; validate on unseen phone photos.",
             "Defect area accuracy depends on foreground 'apple' polygon recall under varied lighting and occlusion.",
@@ -283,8 +318,6 @@ def evaluate_model(
     REPORT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     REPORT_OUTPUT.write_text(serialized, encoding="utf-8")
 
-    save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
-    save_dir.mkdir(parents=True, exist_ok=True)
     (save_dir / "metrics.json").write_text(serialized, encoding="utf-8")
     print(f"Saved evaluation report to: {REPORT_OUTPUT}")
     return summary

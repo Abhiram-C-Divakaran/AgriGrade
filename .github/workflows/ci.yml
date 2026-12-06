@@ -64,6 +64,8 @@ jobs:
             training/prepare_classifier_dataset.py \
             training/organize_downloaded_dataset.py \
             training/convert_labelme_to_yolo_seg.py \
+            training/convert_coco_to_yolo_seg.py \
+            training/defect_acquisition_plan.py \
             training/validate_freshness_dataset.py \
             training/validate_defects_dataset.py \
             training/validate_real_world.py \
@@ -75,6 +77,7 @@ jobs:
             tests/test_ml_api.py \
             tests/test_training_validation.py \
             tests/test_phase3_dataset_pipeline.py \
+            tests/test_phase4_defect_readiness.py \
             tests/test_api_integration.py \
             tests/test_real_models_integration.py
 
@@ -83,6 +86,7 @@ jobs:
           python -m pytest tests/test_scoring.py -v
           python -m pytest tests/test_training_validation.py -v
           python -m pytest tests/test_phase3_dataset_pipeline.py -v
+          python -m pytest tests/test_phase4_defect_readiness.py -v
           python -m pytest tests/test_ml_api.py -v
 
       - name: Run Express + FastAPI integration tests (requires built dist/server.cjs)

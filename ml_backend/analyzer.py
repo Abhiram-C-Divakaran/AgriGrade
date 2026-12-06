@@ -395,7 +395,105 @@ def _validate_defect_item(raw: Any) -> Dict[str, Any]:
             raise InvalidInferenceOutputError("Defect bbox has non-positive width or height.")
         validated["bbox"] = coords
 
+    mask_polygon = raw.get("mask_polygon")
+    if mask_polygon is not None:
+        if not isinstance(mask_polygon, (list, tuple)) or len(mask_polygon) < 3:
+            raise InvalidInferenceOutputError("Defect mask_polygon must contain at least 3 [x, y] vertices.")
+        cleaned_poly: List[List[float]] = []
+        for pt in mask_polygon:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise InvalidInferenceOutputError("Defect mask_polygon vertex must be an [x, y] pair.")
+            try:
+                px, py = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError) as exc:
+                raise InvalidInferenceOutputError("Defect mask_polygon contains non-numeric coordinates.") from exc
+            if not (math.isfinite(px) and math.isfinite(py)):
+                raise InvalidInferenceOutputError("Defect mask_polygon contains non-finite coordinates.")
+            cleaned_poly.append([round(max(0.0, min(1000.0, px)), 1), round(max(0.0, min(1000.0, py)), 1)])
+        validated["mask_polygon"] = cleaned_poly
+
     return validated
+
+
+def _convex_hull_points(points: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Compute 2D convex hull via Andrew's monotone chain (pure Python, deterministic)."""
+    unique = sorted(set(points))
+    if len(unique) <= 2:
+        return unique
+
+    def cross(o: Tuple[int, int], a: Tuple[int, int], b: Tuple[int, int]) -> int:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[int, int]] = []
+    for p in unique:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+
+    upper: List[Tuple[int, int]] = []
+    for p in reversed(unique):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+
+    return lower[:-1] + upper[:-1]
+
+
+def _extract_mask_polygon(
+    mask_bool: np.ndarray,
+    width: int,
+    height: int,
+    xyn_points: Any = None,
+    max_points: int = 32,
+) -> List[List[float]]:
+    """Extract normalized 0..1000 [x, y] polygon vertices from YOLO masks.xyn or a binary mask."""
+    if xyn_points is not None:
+        try:
+            arr = np.asarray(xyn_points, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] == 2 and np.isfinite(arr).all():
+                if arr.shape[0] > max_points:
+                    indices = np.linspace(0, arr.shape[0] - 1, max_points, dtype=int)
+                    arr = arr[indices]
+                return [
+                    [
+                        round(max(0.0, min(1000.0, float(pt[0]) * 1000.0)), 1),
+                        round(max(0.0, min(1000.0, float(pt[1]) * 1000.0)), 1),
+                    ]
+                    for pt in arr
+                ]
+        except Exception:
+            pass
+
+    if mask_bool is None or not np.any(mask_bool) or width <= 0 or height <= 0:
+        return []
+
+    ys, xs = np.nonzero(mask_bool)
+    if len(xs) < 3:
+        return []
+
+    # Sample per-row leftmost & rightmost foreground pixels before hull extraction for O(H) speed
+    unique_ys = np.unique(ys)
+    boundary_pts: List[Tuple[int, int]] = []
+    for row_y in unique_ys:
+        row_xs = xs[ys == row_y]
+        boundary_pts.append((int(row_xs.min()), int(row_y)))
+        if row_xs.max() != row_xs.min():
+            boundary_pts.append((int(row_xs.max()), int(row_y)))
+
+    hull = _convex_hull_points(boundary_pts)
+    if len(hull) < 3:
+        return []
+    if len(hull) > max_points:
+        indices = np.linspace(0, len(hull) - 1, max_points, dtype=int)
+        hull = [hull[int(idx)] for idx in indices]
+
+    return [
+        [
+            round(max(0.0, min(1000.0, 1000.0 * float(x) / float(width))), 1),
+            round(max(0.0, min(1000.0, 1000.0 * float(y) / float(height))), 1),
+        ]
+        for x, y in hull
+    ]
 
 
 def classify_freshness(image: Image.Image) -> Dict[str, Any]:
@@ -450,11 +548,12 @@ def _resize_mask(mask: np.ndarray, height: int, width: int) -> np.ndarray:
         return np.array(resized, dtype=np.float32)
 
 
-def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, Any]], float]:
+def _extract_defects_and_masks(
+    image: Image.Image,
+) -> Tuple[List[Dict[str, Any]], float, List[List[float]]]:
     if defect_model is None:
         raise RuntimeError("Defect segmentation model is not loaded.")
 
-    image_array = np.array(image)
     rgb_image = image.convert("RGB") if image.mode != "RGB" else image
     width, height = rgb_image.size
     if height <= 0 or width <= 0:
@@ -489,8 +588,10 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
         )
 
     masks_data = None
+    masks_xyn = None
     if result.masks is not None:
         masks_data = result.masks.data.detach().cpu().numpy()
+        masks_xyn = getattr(result.masks, "xyn", None)
 
     if masks_data is None:
         raise InvalidInferenceOutputError("Segmentation model returned boxes without masks.")
@@ -501,24 +602,27 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
 
     # Use the largest detected `apple` mask as the visible produce denominator so defect
     # coverage is relative to the apple surface rather than the full image frame.
-    apple_masks: List[np.ndarray] = []
+    apple_candidates: List[Tuple[int, np.ndarray]] = []
     for i, box in enumerate(result.boxes):
         class_id = int(box.cls.item())
         if class_id not in names_map:
             raise InvalidInferenceOutputError(f"Unknown class ID in segmentation output: {class_id}")
         class_name = str(names_map[class_id]).strip().lower()
         if class_name == "apple" and i < len(masks_data):
-            apple_masks.append(_resize_mask(masks_data[i], height, width) > 0.5)
+            apple_candidates.append((i, _resize_mask(masks_data[i], height, width) > 0.5))
 
-    if not apple_masks:
+    if not apple_candidates:
         raise ProduceDetectionError(
             "Apple foreground was not detected. Capture one clearly visible apple and retry."
         )
 
-    apple_mask = max(apple_masks, key=lambda mask: int(mask.sum()))
+    apple_idx, apple_mask = max(apple_candidates, key=lambda pair: int(pair[1].sum()))
     apple_area = float(apple_mask.sum())
     if apple_area <= 0:
         raise ProduceDetectionError("Detected apple mask has zero area.")
+
+    apple_xyn = masks_xyn[apple_idx] if masks_xyn is not None and apple_idx < len(masks_xyn) else None
+    apple_mask_polygon = _extract_mask_polygon(apple_mask, width, height, xyn_points=apple_xyn)
 
     defects: List[Dict[str, Any]] = []
     union_defect_mask = np.zeros((height, width), dtype=bool)
@@ -541,12 +645,15 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
             raise InvalidInferenceOutputError("Defect detection produced an invalid bounding box.")
 
         affected = 0.0
+        defect_polygon: List[List[float]] = []
         if i < len(masks_data):
             defect_mask = _resize_mask(masks_data[i], height, width) > 0.5
             defect_on_apple = np.logical_and(defect_mask, apple_mask)
             union_defect_mask = np.logical_or(union_defect_mask, defect_on_apple)
             affected = 100.0 * float(defect_on_apple.sum()) / apple_area
             affected = max(0.0, min(100.0, affected))
+            defect_xyn = masks_xyn[i] if masks_xyn is not None and i < len(masks_xyn) else None
+            defect_polygon = _extract_mask_polygon(defect_on_apple, width, height, xyn_points=defect_xyn)
 
         x1, y1, x2, y2 = [float(v) for v in xyxy]
         normalized_bbox = [
@@ -556,27 +663,32 @@ def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, 
             round(max(0.0, min(1000.0, 1000.0 * y2 / height)), 1),
         ]
 
-        defects.append(
-            _validate_defect_item(
-                {
-                    "type": class_name,
-                    "confidence": round(confidence, 4),
-                    "severity": severity_from_area(affected),
-                    "affected_area_percent": round(affected, 2),
-                    "bbox": normalized_bbox,
-                }
-            )
-        )
+        defect_payload: Dict[str, Any] = {
+            "type": class_name,
+            "confidence": round(confidence, 4),
+            "severity": severity_from_area(affected),
+            "affected_area_percent": round(affected, 2),
+            "bbox": normalized_bbox,
+        }
+        if len(defect_polygon) >= 3:
+            defect_payload["mask_polygon"] = defect_polygon
+
+        defects.append(_validate_defect_item(defect_payload))
 
     union_area_percent = round(
         max(0.0, min(100.0, 100.0 * float(union_defect_mask.sum()) / apple_area)),
         2,
     )
-    return defects, union_area_percent
+    return defects, union_area_percent, apple_mask_polygon
+
+
+def _extract_defects_and_union_area(image: Image.Image) -> Tuple[List[Dict[str, Any]], float]:
+    defects, union_area, _ = _extract_defects_and_masks(image)
+    return defects, union_area
 
 
 def detect_defects(image: Image.Image) -> List[Dict[str, Any]]:
-    defects, _ = _extract_defects_and_union_area(image)
+    defects, _, _ = _extract_defects_and_masks(image)
     return defects
 
 
@@ -670,8 +782,9 @@ def analyze_image(image_bytes: bytes, produce_type: str) -> Dict[str, Any]:
         }
 
     freshness = _validate_freshness_output(classify_freshness(image))
+    apple_mask_polygon: List[List[float]] = []
     if detect_defects is _DEFAULT_DETECT_DEFECTS:
-        raw_defects, union_area = _extract_defects_and_union_area(image)
+        raw_defects, union_area, apple_mask_polygon = _extract_defects_and_masks(image)
         defects = [_validate_defect_item(item) for item in raw_defects]
         total_defect_area = round(max(0.0, min(100.0, float(union_area))), 2)
     else:
@@ -693,7 +806,7 @@ def analyze_image(image_bytes: bytes, produce_type: str) -> Dict[str, Any]:
         4,
     )
 
-    return {
+    response_payload: Dict[str, Any] = {
         "success": True,
         "ai_available": True,
         "provider": "ml",
@@ -711,3 +824,6 @@ def analyze_image(image_bytes: bytes, produce_type: str) -> Dict[str, Any]:
             "defects": "apple-defects-v1",
         },
     }
+    if len(apple_mask_polygon) >= 3:
+        response_payload["apple_mask_polygon"] = apple_mask_polygon
+    return response_payload
