@@ -1,95 +1,139 @@
-# AgriGrade Apple Dataset Catalog & Preparation Guide
+# AgriGrade Apple Dataset Catalog, Ingestion & Readiness Guide
 
-Large image datasets and trained weights are intentionally **excluded from Git** via `.gitignore`.
+Large image datasets, generated QA previews, and trained model weights are intentionally **excluded from Git** via `.gitignore`.
+
+Phase 3 provides a complete, conservative dataset readiness pipeline before final model training. Every external dataset must be registered with a verified source URL and license in `data/manifests/dataset_sources.csv`.
+
+## Directory Layout
+
+```text
+data/
+├── VERSION                         # Dataset schema/release version tag
+├── raw/
+│   ├── freshness/                  # Raw external freshness downloads (optional staging input)
+│   └── defects/                    # Raw external defect downloads
+├── staging/
+│   ├── freshness/<dataset_name>/   # Validated imported freshness images (UUID filenames)
+│   └── defects/<dataset_name>/     # Validated imported defect images (UUID filenames)
+├── processed/
+│   ├── apple_freshness/            # train / val / test / {fresh,ripe,overripe,decayed}
+│   └── apple_defects/              # images/{train,val,test} & labels/{train,val,test}
+├── real_world_test/                # Strictly held-out smartphone photos (never trained on)
+├── rejected/                       # Corrupted, invalid-format, or undersized rejected images
+└── manifests/
+    ├── apple_dataset_manifest.csv  # Master manifest template / ledger
+    ├── dataset_sources.csv         # Licensed source registry
+    └── dataset_version.json        # Dataset version metadata
+```
+
+---
 
 ## Verified Public Dataset Sources & Licenses
 
-No single public open-license dataset directly provides all 4 AgriGrade freshness classes **and** all 9 YOLO defect polygon classes out of the box. Use the verified public repositories below (checked directly against Hugging Face and Mendeley Data APIs) as legally clean raw image sources:
+No single public open-license dataset directly provides all 4 AgriGrade freshness classes **and** all 9 YOLO defect polygon classes out of the box. Verified open repositories (checked directly against Hugging Face and Mendeley Data APIs):
 
 | Dataset | Host / DOI / URL | License | Relevant Apple Classes | Status / Manual Work Needed |
 | --- | --- | --- | --- | --- |
-| **fruit-ripeness-12clases** (Ayala Hernandez et al., derived from *Fruit Ripeness* v3 by Muhammad's Workspace, Roboflow Universe) | Hugging Face (`https://huggingface.co/datasets/Carlosmg23/fruit-ripeness-12clases`) / Upstream (`https://universe.roboflow.com/muhammads-workspace-pehi8/fruit-ripeness-unjex-oenv5`) | **CC BY 4.0** | Session-grouped (`group_id` via MD5 + pHash) Apple crops in 4 states: `Apple Unripe`, `Apple Ripe`, `Apple Overripe`, `Apple Rotten` (1,694 total; 1,601 non-conflicting) | **Used for Phase 6 freshness training** (`Unripe`→`fresh`, `Ripe`→`ripe`, `Overripe`→`overripe`, `Rotten`→`decayed`), preserving pre-computed `group_id` train/val/test splits to avoid cross-split session leakage. |
-| **Fresh and Rotten Fruits Dataset** (Sultana, Jahan, & Uddin, *Data in Brief* 2022, via Project-AgML `raw` config) | Hugging Face (`https://huggingface.co/datasets/Project-AgML/fresh_rotten_fruit_classification`) / Mendeley DOI `10.17632/bdd69gyhv8.1` | **CC BY 4.0** | Original (non-augmented `raw` config) DSLR `fresh` apples (200) and `rotten` apples (200) | **Used for Phase 6 freshness training** (`fresh`→`fresh`, `rotten`→`decayed`). Exclude the `augmented` config. |
-| **FruitNet** (Meshram & Patil, *Data in Brief* 2022) | Mendeley Data — DOI `10.17632/b6fftwbr2v` (`https://data.mendeley.com/datasets/b6fftwbr2v`) | **CC BY 4.0** | Smartphone `Good`, `Mixed`, and `Bad` apples in varied lighting/backgrounds | Useful for additional smartphone diversity or held-out real-world phone-photo validation. |
+| **fruit-ripeness-12clases** (Ayala Hernandez et al., derived from *Fruit Ripeness* v3 by Muhammad's Workspace, Roboflow Universe) | Hugging Face (`https://huggingface.co/datasets/Carlosmg23/fruit-ripeness-12clases`) / Upstream (`https://universe.roboflow.com/muhammads-workspace-pehi8/fruit-ripeness-unjex-oenv5`) | **CC BY 4.0** | Session-grouped (`group_id` via MD5 + pHash) Apple crops: `Apple Unripe`, `Apple Ripe`, `Apple Overripe`, `Apple Rotten` (1,694 total; 1,601 non-conflicting) | Used for initial local freshness baseline (`Unripe`→`fresh`, `Ripe`→`ripe`, `Overripe`→`overripe`, `Rotten`→`decayed`). Image crops only—no defect polygons. |
+| **Fresh and Rotten Fruits Dataset** (Sultana, Jahan, & Uddin, *Data in Brief* 2022, via Project-AgML `raw` config) | Hugging Face (`https://huggingface.co/datasets/Project-AgML/fresh_rotten_fruit_classification`) / Mendeley DOI `10.17632/bdd69gyhv8.1` | **CC BY 4.0** | Original (non-augmented `raw` config) DSLR `fresh` apples (200) and `rotten` apples (200) | Used alongside `Carlosmg23` for initial local freshness baseline (`fresh`→`fresh`, `rotten`→`decayed`). Exclude the `augmented` config. |
+| **FruitNet** (Meshram & Patil, *Data in Brief* 2022) | Mendeley Data — DOI `10.17632/b6fftwbr2v` (`https://data.mendeley.com/datasets/b6fftwbr2v`) | **CC BY 4.0** | Smartphone `Good`, `Mixed`, and `Bad` apples in varied lighting/backgrounds | Ambiguous labels (`Good`/`Mixed`/`Bad`) route to `label_review.csv` for human review; strong candidate for real-world smartphone diversity. |
 | **Good and bad classification of apple** (Mandal & Sarkar, 2025) | Mendeley Data — DOI `10.17632/n2gsjb3vk3.1` (`https://data.mendeley.com/datasets/n2gsjb3vk3/1`) | **CC BY 4.0** | `Good` (blemish-free) vs `Bad` (bruised, cut, cracked, discolored, rotten) | Image-level labels only; requires manual polygon annotation for YOLO segmentation. |
 | **Mendeley "apple" defect dataset** (2025) | Mendeley Data — DOI `10.17632/zwy59mxryb.1` (`https://data.mendeley.com/datasets/zwy59mxryb/1`) | **CC BY 4.0** | Image-level classes: healthy, insect damage, rot, bruising, cracks, lesions, black spots, wrinkles | **Classification only (no polygon masks).** Requires manual Labelme/CVAT polygon annotation before YOLO segmentation training. |
-| **FruitVision** (Bijoy et al., *Data in Brief* 2025) | Mendeley Data — DOI `10.17632/xkbjx8959c.2` (`https://data.mendeley.com/datasets/xkbjx8959c/2`) | **CC BY-NC-ND 4.0** | Original `Fresh`, `Rotten`, and `Formalin-mixed` apples | Non-commercial / NoDerivatives license (`CC BY-NC-ND 4.0`); excluded from Phase 6 CC BY 4.0 training corpus. |
-| **MinneApple** (University of Minnesota) | GitHub (`https://github.com/nicolaihaeni/MinneApple`) / HF `Project-AgML/apple_segmentation_minnesota` | **MIT** | Orchard apple instance segmentation masks (`apple` class only) | Covers foreground `apple` in orchard trees only — **zero post-harvest defect classes**. |
+| **FruitVision** (Bijoy et al., *Data in Brief* 2025) | Mendeley Data — DOI `10.17632/xkbjx8959c.2` (`https://data.mendeley.com/datasets/xkbjx8959c/2`) | **CC BY-NC-ND 4.0** | Original `Fresh`, `Rotten`, and `Formalin-mixed` apples | Non-commercial / NoDerivatives license (`CC BY-NC-ND 4.0`); excluded from CC BY 4.0 training corpus. |
+| **MinneApple** (University of Minnesota) | GitHub (`https://github.com/nicolaihaeni/MinneApple`) / HF `Project-AgML/apple_segmentation_minnesota` | **MIT** | Orchard apple instance segmentation masks (`apple` class only) | Orchard context with **zero post-harvest defect classes**. |
 
-> **Public Defect Segmentation Annotation Gap:** Exhaustive verification across Hugging Face, GitHub, Zenodo, and Mendeley Data confirmed that **no public open-license dataset provides normalized polygon or pixel masks for all 9 required AgriGrade defect classes** (`apple`, `rot`, `mold`, `bruise`, `dark_spot`, `cut`, `crack`, `discoloration`, `pest_damage`). AgriGrade intentionally refuses to fabricate masks or convert image-level classification labels into fake segmentation masks. Annotate real apple photos with Labelme or CVAT (including the mandatory `0: apple` foreground polygon plus visible defect polygons) before running `training/train_defects.py`.
+> **Public Defect Segmentation Annotation Gap:** Exhaustive verification across Hugging Face, GitHub, Zenodo, and Mendeley Data confirmed that **no public open-license dataset provides normalized polygon or pixel masks for all 9 required AgriGrade defect classes** (`apple`, `rot`, `mold`, `bruise`, `dark_spot`, `cut`, `crack`, `discoloration`, `pest_damage`). AgriGrade intentionally refuses to fabricate masks or convert image-level classification labels into fake segmentation masks.
 
 ---
 
-## 1. Freshness Classification Dataset (`EfficientNet-B0`)
+## 1. Phase 3 Dataset Import & Ingestion
 
-### Target Layout
+### A. Import a Licensed External Apple Dataset
 
-```text
-data/raw/apple_freshness/
-├── fresh/
-├── ripe/
-├── overripe/
-├── decayed/
-└── sources.json   # Auto-generated source & license provenance registry
-```
-
-### Organize Downloaded Images with Source & License Tracking
-
-Use `training/organize_downloaded_dataset.py` to import downloaded folders while automatically skipping pre-augmented copies, verifying image integrity, deduplicating by SHA-256, and recording provenance in `sources.json`:
+Requires a documented `--source-url` and `--license`. Validates image format/readability/minimum size (`128px`), computes SHA-256 and 64-bit DCT perceptual hash, assigns deterministic UUIDv5 `image_id`s, copies valid files to `data/staging/<task>/<name>/`, copies invalid files to `data/rejected/<name>/`, logs rejections to `data/manifests/rejections_<name>.csv`, updates `data/manifests/apple_dataset_manifest.csv`, and registers the source in `data/manifests/dataset_sources.csv`:
 
 ```bash
-python training/organize_downloaded_dataset.py \
-  --source-dir path/to/extracted_fruitvision \
-  --map Apple_Fresh:fresh \
-  --map Apple_Rotten:decayed \
-  --exclude aug \
-  --source-name "FruitVision" \
+python training/import_dataset.py \
+  --source /path/to/downloaded_apple_dataset \
+  --name dataset_name \
+  --task freshness \
+  --source-url https://example.org/dataset \
   --license "CC BY 4.0" \
-  --url "https://doi.org/10.17632/xkbjx8959c.2"
+  --license-url https://creativecommons.org/licenses/by/4.0/ \
+  --classes "fresh,ripe,overripe,decayed"
 ```
 
-### Validate, Deduplicate & Split (`70% / 15% / 15%`, Seed `42`)
+Use `--task defects` for defect segmentation image sources.
+
+### B. Import Custom Smartphone Photos (Never Auto-Labeled)
 
 ```bash
-python training/validate_freshness_dataset.py --mode raw
-python training/prepare_classifier_dataset.py
-python training/validate_freshness_dataset.py --mode processed
+python training/import_custom_images.py --source ./phone_photos --task freshness
+python training/import_custom_images.py --source ./phone_photos --task defects
+python training/import_custom_images.py --source ./held_out_phone_photos --task real_world_test
 ```
 
-Outputs:
-- `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/`
-- `data/processed/apple_freshness_manifest.csv` (`image_path`, `class`, `split`, `source_path`, `dataset_source`, `license`, `sha256`)
-- `data/processed/apple_freshness_provenance.json` (dataset sources, URLs, licenses, class/split distributions, manifest SHA-256, seed)
-
-### Phase 6 Verified Freshness Corpus Summary (Local, Gitignored)
-
-Prepared from the two verified **CC BY 4.0** datasets above (`Carlosmg23/fruit-ripeness-12clases` + `Project-AgML/fresh_rotten_fruit_classification` raw config), excluding conflicting annotations (`93`), pre-augmented copies (`12`), and exact/perceptual duplicates (`126`):
-
-| Split | `fresh` | `ripe` | `overripe` | `decayed` | Total |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **train** | 305 | 412 | 176 | 352 | **1,245** |
-| **val** | 81 | 100 | 54 | 78 | **313** |
-| **test** (held-out) | 80 | 93 | 54 | 78 | **305** |
-| **Total** | **466** | **605** | **284** | **508** | **1,863** |
-
-- `validate_freshness_dataset.py --mode processed`: **VALID** (`0` corrupted images, `0` cross-split SHA-256 leakage, `0` photo-session `group_id` leakage, train imbalance ratio `2.34`).
-- `manifest_sha256`: `363a2cad00b8804a297997a9c4094b9447de373f76781f5ee9dff8bfc7dadb14`
+Custom phone photos are stored with `annotation_status="unlabeled"` and empty labels until reviewed manually. Held-out phone photos (`--task real_world_test`) are isolated under `data/real_world_test/custom/` with `split="real_world_test"`.
 
 ---
 
-## 2. Defect Segmentation Dataset (`YOLO11-seg`)
+## 2. Image Validation, Deduplication & Label Normalization
 
-### Required 9-Class Mapping (`training/apple_defects.yaml`)
+```bash
+# Validate image formats (JPG/JPEG/PNG/WEBP), decode integrity, and min dimensions (128x128)
+python training/validate_images.py --source data/staging
+# Optional: move rejected files out of staging into data/rejected/
+python training/validate_images.py --source data/staging --move-rejected
+
+# Detect SHA-256 exact duplicates, 64-bit pHash near-duplicates (Hamming <= 6),
+# and cross-split / real_world_test data leakage
+python training/deduplicate.py
+
+# Normalize canonical freshness labels (fresh, ripe, overripe, decayed)
+# and queue uncertain labels into data/manifests/label_review.csv
+python training/normalize_labels.py
+```
+
+### Manual Review Workflows (Zero Auto-Guessing)
+- **Ambiguous freshness labels (`data/manifests/label_review.csv`):** Review each pending row, enter one of `fresh`, `ripe`, `overripe`, `decayed` in `suggested_label`, set `review_status` to `resolved`, and re-run `python training/normalize_labels.py`. See [docs/DATASET_LABEL_GUIDE.md](../docs/DATASET_LABEL_GUIDE.md).
+- **Exact duplicate records (`data/manifests/duplicates.csv`):** Inspect duplicate SHA-256 pairs across imported datasets, remove redundant rows or confirm canonical retention by setting `review_status` to `resolved`, and re-run `python training/deduplicate.py`.
+- **Near-duplicate pairs (`data/manifests/near_duplicates.csv`):** Near-duplicates are never deleted automatically. Inspect flagged pairs, ensure near-identical photos stay in the same split (or remove duplicates), mark `review_status` as `resolved`, and re-run `python training/deduplicate.py`.
+
+---
+
+## 3. Leakage-Free Train / Validation / Test Splitting (`split_dataset.py`)
+
+Split validated, deduplicated, human-reviewed images from `data/manifests/apple_dataset_manifest.csv` into `70% / 15% / 15%` (seed `42`) folders ready for **EfficientNet-B0** and **YOLO11-seg**:
+
+```bash
+python training/split_dataset.py --task all --seed 42
+# Or split one task at a time:
+python training/split_dataset.py --task freshness
+python training/split_dataset.py --task defects --defect-labels-dir path/to/yolo_labels
+# Optional: keep every image from each source_dataset inside a single split (requires >=3 sources per class):
+python training/split_dataset.py --task all --seed 42 --group-by-source
+```
+
+Leakage guarantees enforced by `training/split_dataset.py`:
+- Uses Union-Find clustering to keep `parent_image_id` augmentation families and near-duplicate pHash clusters in the **same split**.
+- Writes `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/` and `data/processed/apple_defects/{images,labels}/{train,val,test}/`, updates the `split` column in `apple_dataset_manifest.csv`, emits deterministic per-split manifests (`data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv`), and refreshes `dataset_version.json`.
+- Excludes exact SHA-256 duplicates, rejected rows, `needs_review` / unlabeled rows, and any image matching `data/real_world_test/` by exact hash or near-duplicate pHash cluster.
+
+See [docs/DATASET_MANIFEST_GUIDE.md](../docs/DATASET_MANIFEST_GUIDE.md) for the complete column-by-column manifest and QA report schema.
+
+*(Alternative folder-only classifier preparation from `data/raw/apple_freshness/` remains available via `python training/prepare_classifier_dataset.py` and `python training/validate_freshness_dataset.py`.)*
+
+---
+
+## 4. Defect Segmentation Annotation & QA (`YOLO11-seg`)
+
+Required 9-class mapping in `training/apple_defects.yaml`:
 
 `0: apple`, `1: rot`, `2: mold`, `3: bruise`, `4: dark_spot`, `5: cut`, `6: crack`, `7: discoloration`, `8: pest_damage`
 
-Every labeled image **must** contain:
-- One polygon for the visible foreground apple surface (`0: apple`).
-- Polygons for every visible defect (`1..8`).
+Every labeled image **must** include at least one `0: apple` foreground polygon plus polygons for every visible defect (`1..8`). See [docs/DEFECT_ANNOTATION_GUIDE.md](../docs/DEFECT_ANNOTATION_GUIDE.md).
 
-### Option A: Annotate Offline with Labelme & Convert Automatically
-
-Annotate polygons in Labelme using the exact class names above, then convert and deterministically split into YOLO segmentation format:
+### Convert Labelme Polygons to Normalized YOLO Segmentation Splits
 
 ```bash
 python training/convert_labelme_to_yolo_seg.py \
@@ -98,50 +142,72 @@ python training/convert_labelme_to_yolo_seg.py \
   --license "CC BY 4.0"
 ```
 
-### Option B: Export Directly from CVAT / Roboflow in YOLO Segmentation Format
-
-Place images and normalized `.txt` polygon labels (`<class_id> <x1> <y1> <x2> <y2> <x3> <y3> ...` with coordinates in `[0.0, 1.0]`) into:
-
-```text
-data/processed/apple_defects/
-├── images/
-│   ├── train/
-│   ├── val/
-│   └── test/
-└── labels/
-    ├── train/
-    ├── val/
-    └── test/
-```
-
-### Validate Defect Dataset Before Training
+### Validate Segmentation Annotations & Generate Visual QA Previews
 
 ```bash
+python training/validate_annotations.py --dataset data/processed/apple_defects
 python training/validate_defects_dataset.py --require-test
+python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
+python training/dataset_report.py
 ```
 
-Checks: YAML class alignment, corrupted images, missing/orphan labels, normalized `[0.0, 1.0]` polygon coordinates, presence of foreground `apple` polygon in every label file, per-class polygon counts, and cross-split SHA-256 leakage.
+Outputs:
+- `artifacts/annotation_validation_report.csv` and `artifacts/annotation_validation_summary.json`
+- `artifacts/annotation_previews/*.jpg` (color-coded polygon overlays rendered via Pillow—no OpenCV required)
+- `artifacts/dataset_report.json` and `artifacts/dataset_report.csv`
 
 ---
 
-## 3. Real-World Validation Set (Unseen Phone Photos)
+## 5. Dataset Readiness Gate (`prepare_all_data.py`)
 
-Maintain a separate folder of unseen smartphone photos (healthy, bruised, rotten, moldy, multi-defect apples under varied lighting, backgrounds, and camera angles) with a ground-truth CSV:
-
-```csv
-image_path,expected_freshness,expected_defects,expected_grade,lighting,background,angle,notes
-samples/apple_01.jpg,fresh,,A,daylight,wood table,top,clean store apple
-samples/apple_02.jpg,decayed,rot;mold,Reject,indoor,counter,side,extensive soft rot
-```
-
-After training both checkpoints, run:
+Run the end-to-end readiness gate before starting final production training:
 
 ```bash
-python training/validate_real_world.py --csv data/real_world/ground_truth.csv
+python training/prepare_all_data.py
 ```
 
-## Dataset Quality Rules
+This checks directory structure, image integrity, master manifest and source/license registration, exact/near duplicates, cross-split and `real_world_test` leakage, freshness class counts (`>= 1000` per class), defect polygon counts (`>= 3000` `apple` masks and per-defect minimums), train/val/test split population, and the separate held-out real-world phone-photo test set (`>= 200` images). It writes `artifacts/dataset_readiness_report.json` and exits with code `3` (`DATASET READY FOR TRAINING: NO`) whenever any mandatory requirement is missing.
 
-- Always split original images **before** any augmentation; never put augmented copies of the same original in both train and test.
-- Keep dataset source/license metadata recorded in `sources.json` and the generated manifest CSVs.
-- Include healthy apples alongside mild, moderate, and severe defects across varied lighting and non-white backgrounds.
+Only proceed to final production training when `prepare_all_data.py` reports:
+
+```text
+DATASET READY FOR TRAINING: YES
+```
+
+### How to Interpret the Readiness Report (`artifacts/dataset_readiness_report.json`)
+
+- **Exit code & console verdict:** `0` with `DATASET READY FOR TRAINING: YES` means every conservative threshold and integrity check passed. Exit code `3` with `DATASET READY FOR TRAINING: NO` lists every unmet requirement under `BLOCKERS:`.
+- **`freshness_counts` & `defect_instances`:** Counts unique, non-augmented, non-rejected original images per freshness class (`>= 1,000` each) and validated YOLO polygon instances (`apple >= 3,000`; `rot >= 1,000`; `bruise >= 700`; `dark_spot >= 700`; `discoloration >= 500`; `mold >= 300`; `cut >= 300`; `crack >= 300`; `pest_damage >= 200`).
+- **`validation_checks` & `manifest_integrity`:** Every counter (`staging_images_invalid`, `real_world_images_invalid`, `processed_freshness_corrupted`, `pending_exact_duplicates`, `pending_near_duplicates`, `cross_split_leakage`, `pending_label_review`, `invalid_defect_labels`, `inconsistent_labels`, `annotation_critical_errors`) must be `0`, and `manifest_integrity` must report zero missing columns, missing provenance rows, or invalid splits.
+- **`artifacts/dataset_report.json`:** Inspect `freshness_imbalance_ratio`, `source_split_distribution`, and `sources_spanning_multiple_splits` to review class balance and source coverage across `train`, `val`, and `test`.
+- **Proceeding to training after `YES`:** Run `python training/train_freshness.py`, `python training/evaluate_freshness.py`, `python training/train_defects.py`, `python training/evaluate_defects.py`, and `python training/validate_real_world.py --csv data/real_world_test/ground_truth.csv` (see [models/README.md](../models/README.md)).
+
+## 6. Real-World Validation Set (Unseen Phone Photos)
+
+Keep `data/real_world_test/` completely outside training, validation, augmentation, and hyperparameter tuning. Once both models are trained, evaluate end-to-end grading on unseen smartphone photos using:
+
+```bash
+python training/validate_real_world.py --csv data/real_world_test/ground_truth.csv
+```
+
+## Data Leakage & Provenance Rules
+
+- Split original image groups **before** any augmentation; never place an original in `train` and a rotated/cropped/re-encoded copy in `val`, `test`, or `real_world_test`.
+- Never auto-label uncertain images without human review.
+- Keep dataset source URLs and licenses recorded in `data/manifests/dataset_sources.csv` and generated manifests.
+
+---
+
+## Common Troubleshooting
+
+| Symptom / Blocker | Cause | Resolution |
+| --- | --- | --- |
+| `ValueError: A documented source URL and license are required` | `import_dataset.py` was called with blank `--source-url` or `--license`. | Re-run with the verified repository URL and SPDX license (e.g. `--license "CC BY 4.0"`). |
+| `Image validation found N invalid or corrupted image(s)` | Unsupported formats (`.bmp`, `.gif`, `.heic`), empty/truncated files, or images smaller than `128x128` exist in `data/staging/` or `data/real_world_test/`. | Inspect `data/manifests/image_rejections.csv` and move invalid files out using `python training/validate_images.py --source data/staging --move-rejected`. |
+| `N freshness labels still need manual review` | Source folder names were blank, ambiguous (`good`, `bad`, `mixed`, `unripe`), or conflicted across exact duplicates. | Open `data/manifests/label_review.csv`, set `suggested_label` (`fresh`, `ripe`, `overripe`, or `decayed`), change `review_status` to `resolved`, and re-run `python training/normalize_labels.py`. |
+| `N exact-duplicate / near-duplicate pairs still require review` | `duplicates.csv` or `near_duplicates.csv` contains rows with `review_status=pending`. | Inspect the flagged pairs, remove duplicates or ensure related shots stay in one split, set `review_status=resolved`, and re-run `python training/deduplicate.py`. |
+| `Detected N cross-split or real-world-test leakage record(s)` | The same or near-identical image appears in more than one of `train`, `val`, `test`, or `real_world_test`. | Check `data/manifests/cross_split_leakage.csv`, remove the overlapping file(s) from training/validation, and re-run `python training/split_dataset.py --task all --seed 42`. |
+| `missing apple foreground polygon (class 0)` | A YOLO `.txt` label in `data/processed/apple_defects/labels/` omits class `0` (`apple`), which is required as the defect-area denominator. | Add the foreground `apple` polygon in Labelme/CVAT, re-export, and re-run `python training/validate_annotations.py`. |
+| `coordinate X outside 0..1` or `polygon requires at least 3 x/y points` | Raw pixel coordinates or bounding boxes (`4` numbers) were exported instead of normalized YOLO segmentation polygons. | Re-export using YOLO segmentation polygon format (normalized `[0.0, 1.0]`, at least 3 `(x, y)` pairs per object) or convert Labelme JSONs via `training/convert_labelme_to_yolo_seg.py`. |
+| `Freshness class X has N unique original images; target is at least 1000 originals` | Augmented copies (`is_augmented=true`) or duplicate hashes do not count toward the conservative 1,000-original threshold. | Collect additional distinct real apple photos for the under-represented class rather than duplicating or augmenting existing images. |
+| `ModuleNotFoundError: No module named 'training'` | Scripts or `pytest` were executed outside the repository root directory. | Run commands from the repository root (`cd AgriGrade-main`) using `python training/<script>.py` or `python -m pytest tests/ -v`. |

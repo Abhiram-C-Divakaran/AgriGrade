@@ -83,7 +83,17 @@ Copy `.env.example` to `.env` (never commit `.env` to Git):
 cp .env.example .env
 ```
 
-### Option A: Google Gemini Vision Provider (Multi-Produce)
+### Option A: Groq Vision Provider (Multi-Produce)
+
+```env
+ANALYSIS_PROVIDER="groq"
+GROQ_API_KEY="your_real_groq_api_key"
+GROQ_MODEL="qwen/qwen3.8-27b"
+PORT="3000"
+VITE_API_URL=""
+```
+
+### Option B: Google Gemini Vision Provider (Multi-Produce)
 
 ```env
 ANALYSIS_PROVIDER="gemini"
@@ -92,7 +102,7 @@ PORT="3000"
 VITE_API_URL=""
 ```
 
-### Option B: Custom Python Apple ML Provider (Apple Only, with Optional Gemini Fallback)
+### Option C: Custom Python Apple ML Provider (Apple Only, with Optional Gemini Fallback)
 
 ```env
 ANALYSIS_PROVIDER="ml"
@@ -109,7 +119,9 @@ VITE_API_URL=""
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ANALYSIS_PROVIDER` | `gemini` | Active backend provider: `gemini` or `ml` |
+| `ANALYSIS_PROVIDER` | `gemini` | Active backend provider: `groq`, `gemini`, or `ml` |
+| `GROQ_API_KEY` | *(unset)* | Required when `ANALYSIS_PROVIDER="groq"` |
+| `GROQ_MODEL` | `qwen/qwen3.8-27b` | Optional Groq multimodal vision model override |
 | `GEMINI_API_KEY` | *(unset)* | Required for Gemini provider or when `ML_FALLBACK_TO_GEMINI="true"` |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Optional Gemini vision model override |
 | `ML_API_URL` | `http://localhost:8000` | Base URL of the Python FastAPI ML service |
@@ -169,15 +181,17 @@ python -m pytest tests/ -v
 
 ### Latest Verified Automated Results
 
+- `npm install`: **PASS**
 - `npm run lint` (`tsc --noEmit`): **PASS** (0 errors)
 - `npm run build` (`vite build` + `esbuild server.ts`): **PASS**
 - `npm run test:frontend` (`tests/frontend.test.tsx`): **PASS** (6/6 groups — `localStorage` persistence, duplicate guard, corrupted storage recovery, filtering, Dashboard 5-grade & 7-day analytics, RFC 4180 CSV export, all 6 routes, 404 fallback, and responsive navigation)
-- `python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v` (lightweight CI suite): **PASS — 61 passed, 0 failed, 0 skipped**:
+- `python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v` (lightweight CI suite): **PASS — 82 passed, 0 failed, 0 skipped**:
   - `tests/test_scoring.py` (31 passed): grade thresholds, score bounds, mold/rot/freshness caps, malformed inputs
   - `tests/test_training_validation.py` (11 passed): split separation, `apple_defects.yaml` mapping, polygon/normalized-coord label checks, freshness & defect dataset audit scripts, source provenance & manifest generation (`apple_freshness_provenance.json`, `apple_defects_provenance.json`), Labelme conversion, and real-world validator readiness guards
+  - `tests/test_phase3_dataset_pipeline.py` (20 passed): dataset source discovery, licensed & custom phone-photo importers, image validation & combined rejection reports, SHA-256 & pure-NumPy 64-bit pHash deduplication with exact/near review-status preservation, cross-split & `real_world_test` leakage detection, freshness & defect label normalization, conflicting duplicate label detection & manual-review queue, cluster-atomic & `--group-by-source` leakage-free splitting + reproducible `train`/`val`/`test` CSV manifests (`split_dataset.py`), YOLO annotation validation & Pillow QA previews, conservative PR #3 threshold guardrails, class-imbalance & source-split reporting (`dataset_report.py`), and full 8-step `prepare_all_data.py` readiness gate (positive & negative failure cases)
   - `tests/test_ml_api.py` (15 passed): FastAPI health & partial-load checks, input validation, missing weights (`503`), unsupported produce (`422`), invalid inference output (`502`), freshness classification pipeline, multi-class defect segmentation & mask resizing, overlapping-mask union area, and PIL RGB / `imgsz=640` Ultralytics regression check
-  - `tests/test_api_integration.py` (4 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini key (`503`), isolated missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, and opt-in `ML_FALLBACK_TO_GEMINI` end-to-end grading fallback
-- `python -m pytest tests/ -v -rs` (complete suite including real-checkpoint integration tests): **62 passed, 0 failed, 2 skipped**:
+  - `tests/test_api_integration.py` (5 passed): live Express bundle (`dist/server.cjs`) + live `uvicorn` FastAPI integration, SPA fallback, missing Gemini/Groq keys (`503`), isolated missing ML weights (`503`), unsupported produce (`422`), mocked upstream contract/error sanitization, opt-in `ML_FALLBACK_TO_GEMINI`, and Groq Vision OpenAI-compatible grading
+- `python -m pytest tests/ -v -rs` (complete suite including real-checkpoint integration tests): **83 passed, 0 failed, 2 skipped**:
   - `tests/test_real_models_integration.py` (1 passed, 2 skipped): **PASS** on real local `models/apple_freshness_best.pt` loading, unmocked `classify_freshness()` inference on a held-out test apple image, and honest HTTP `503` partial-readiness verification; **2 skipped** for full dual-model `/api/analyze` readiness because `models/apple_defects_best.pt` and `ultralytics` are not yet present.
 
 > **Mocked Tests vs Real AI Inference:** `tests/test_ml_api.py` and `tests/test_api_integration.py` validate API contracts, error sanitization, and mask math using lightweight in-memory mocks and local test servers. `tests/test_real_models_integration.py` executes real unmocked PyTorch inference against the locally trained `models/apple_freshness_best.pt` checkpoint; full dual-model Apple ML grading (`/api/analyze`) remains gated (`503`) until a genuinely trained `models/apple_defects_best.pt` segmentation checkpoint is also available.
@@ -294,9 +308,40 @@ The FastAPI service loads models once at startup (no per-request reloading), rep
 
 </details>
 
-### Dataset Acquisition, Annotation & Validation
+### Phase 3 — Dataset Acquisition, Ingestion, Annotation QA & Readiness Gate
 
-Large datasets are intentionally excluded from Git. Collect original, diverse Apple photos (healthy, bruised, spotted, cut/cracked, discolored, pest-damaged, rotten, moldy across varied lighting and non-white backgrounds) and organize them as documented in [data/README.md](data/README.md):
+Large datasets and generated previews are intentionally excluded from Git. Before running final production model training, prepare and audit the Apple dataset using the Phase 3 readiness pipeline documented in [data/README.md](data/README.md), [docs/DATASET_MANIFEST_GUIDE.md](docs/DATASET_MANIFEST_GUIDE.md), [docs/DATASET_LABEL_GUIDE.md](docs/DATASET_LABEL_GUIDE.md), and [docs/DEFECT_ANNOTATION_GUIDE.md](docs/DEFECT_ANNOTATION_GUIDE.md):
+
+```bash
+# 1. Import a licensed external Apple dataset (requires --source-url and --license)
+python training/import_dataset.py \
+  --source /path/to/dataset \
+  --name dataset_name \
+  --task freshness \
+  --source-url https://example.org/dataset \
+  --license "CC BY 4.0"
+
+# 2. Import custom smartphone Apple photos (never auto-labeled; held-out test set kept separate)
+python training/import_custom_images.py --source ./phone_photos --task freshness
+python training/import_custom_images.py --source ./phone_photos --task defects
+python training/import_custom_images.py --source ./held_out_phone_photos --task real_world_test
+
+# 3. Validate images, detect exact/near duplicates & split leakage, normalize labels, and create leakage-free splits
+python training/validate_images.py --source data/staging
+python training/deduplicate.py
+python training/normalize_labels.py
+python training/split_dataset.py --task all --seed 42
+python training/validate_annotations.py --dataset data/processed/apple_defects
+python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
+python training/dataset_report.py
+
+# 4. Run the conservative end-to-end readiness gate (exits 3 until all mandatory checks pass)
+python training/prepare_all_data.py
+```
+
+`split_dataset.py` also generates deterministic per-split manifests (`data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv`) alongside `data/processed/`. Only proceed to final production training once `prepare_all_data.py` reports `DATASET READY FOR TRAINING: YES`. For troubleshooting common blockers (missing license metadata, ambiguous labels, duplicate reviews, or missing class-0 `apple` polygons), see [data/README.md](data/README.md#common-troubleshooting).
+
+### Model Training & Held-Out Evaluation Commands
 
 - **Freshness Classification (`data/raw/apple_freshness/`):** Four class subfolders (`fresh/`, `ripe/`, `overripe/`, `decayed/`). Avoid placing augmented copies of the same original across splits.
 - **Defect Segmentation (`data/processed/apple_defects/`):** YOLO polygon annotations (`<class_id> <x1> <y1> <x2> <y2> <x3> <y3> ...` with coordinates normalized to `[0.0, 1.0]`) using the 9 classes in `training/apple_defects.yaml` (`0: apple`, `1: rot`, `2: mold`, `3: bruise`, `4: dark_spot`, `5: cut`, `6: crack`, `7: discoloration`, `8: pest_damage`). Every labeled image must include a foreground `apple` (`class 0`) polygon.

@@ -17,9 +17,30 @@ models/*.pt
 models/*.pth
 models/*.onnx
 
+# Large/local datasets
 data/raw/**
 !data/raw/.gitkeep
+data/staging/**
+!data/staging/.gitkeep
 data/processed/**
 !data/processed/.gitkeep
 data/custom/**
 !data/custom/.gitkeep
+data/real_world_test/**
+!data/real_world_test/.gitkeep
+data/rejected/**
+!data/rejected/.gitkeep
+
+# Generated QA artifacts & ephemeral manifest reports
+artifacts/**
+!artifacts/.gitkeep
+data/manifests/image_validation_report.csv
+data/manifests/image_rejections.csv
+data/manifests/duplicates.csv
+data/manifests/near_duplicates.csv
+data/manifests/cross_split_leakage.csv
+data/manifests/label_review.csv
+data/manifests/rejections_*.csv
+data/manifests/train_manifest.csv
+data/manifests/val_manifest.csv
+data/manifests/test_manifest.csv
