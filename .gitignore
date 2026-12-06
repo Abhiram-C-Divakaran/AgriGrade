@@ -31,5 +31,13 @@ data/real_world_test/**
 data/rejected/**
 !data/rejected/.gitkeep
 
-# Generated QA artifacts
-artifacts/annotation_previews/**
+# Generated QA artifacts & ephemeral manifest reports
+artifacts/**
+!artifacts/.gitkeep
+data/manifests/image_validation_report.csv
+data/manifests/image_rejections.csv
+data/manifests/duplicates.csv
+data/manifests/near_duplicates.csv
+data/manifests/cross_split_leakage.csv
+data/manifests/label_review.csv
+data/manifests/rejections_*.csv

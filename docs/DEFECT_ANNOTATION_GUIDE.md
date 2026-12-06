@@ -60,3 +60,19 @@ Each line is:
 `class_id x1 y1 x2 y2 x3 y3 ...`
 
 Coordinates must be normalized to 0..1 and each polygon needs at least three points.
+
+## Conversion & QA commands
+
+```bash
+# Convert Labelme polygon JSON annotations into normalized train/val/test YOLO splits
+python training/convert_labelme_to_yolo_seg.py \
+  --input-dir path/to/labelme_annotated_apples \
+  --source-name "AgriGrade Manual Polygon Set" \
+  --license "CC BY 4.0"
+
+# Validate YAML class mapping, image-label pairing, orphan labels, coordinates, and class-0 apple polygons
+python training/validate_annotations.py --dataset data/processed/apple_defects
+
+# Render color-coded polygon previews to artifacts/annotation_previews/ for manual visual QA
+python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
+```

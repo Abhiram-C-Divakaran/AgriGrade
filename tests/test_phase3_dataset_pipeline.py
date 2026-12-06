@@ -1,0 +1,459 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from training import (
+    data_utils,
+    dataset_report,
+    deduplicate,
+    import_custom_images,
+    import_dataset,
+    normalize_labels,
+    prepare_all_data,
+    preview_annotations,
+    validate_annotations,
+    validate_images,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_distinct_image(
+    path: Path,
+    seed: int,
+    size: tuple[int, int] = (160, 160),
+    fmt: str = "JPEG",
+) -> Path:
+    """Create a synthetic fixture image with a unique spatial pattern so pHashes are distinct."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    # Use coarse random blocks + deterministic shape so DCT perceptual hashes are genuinely unique
+    grid = rng.integers(20, 235, size=(8, 8, 3), dtype=np.uint8)
+    base = Image.fromarray(grid, mode="RGB").resize(size, resample=Image.Resampling.BILINEAR)
+    draw = ImageDraw.Draw(base)
+    x0 = int(rng.integers(4, max(5, size[0] // 2)))
+    y0 = int(rng.integers(4, max(5, size[1] // 2)))
+    x1 = min(size[0] - 2, x0 + int(rng.integers(max(6, size[0] // 4), max(8, size[0] // 2))))
+    y1 = min(size[1] - 2, y0 + int(rng.integers(max(6, size[1] // 4), max(8, size[1] // 2))))
+    draw.ellipse([x0, y0, x1, y1], fill=(int(rng.integers(0, 255)), int(rng.integers(0, 255)), int(rng.integers(0, 255))))
+    base.save(path, format=fmt)
+    return path
+
+
+def test_data_utils_phash_and_image_validation(tmp_path: Path) -> None:
+    img_a = _make_distinct_image(tmp_path / "a.jpg", seed=101)
+    img_b = _make_distinct_image(tmp_path / "b.jpg", seed=202)
+
+    # Identical image -> Hamming distance 0
+    h_a = data_utils.phash_file(img_a)
+    h_b = data_utils.phash_file(img_b)
+    assert len(h_a) == 16
+    assert data_utils.hamming_hex(h_a, h_a) == 0
+    assert data_utils.hamming_hex(h_a, h_b) > 6
+
+    # Re-encoded slightly compressed copy -> near-duplicate (small Hamming distance)
+    near_copy = tmp_path / "a_recompressed.jpg"
+    with Image.open(img_a) as im:
+        im.save(near_copy, format="JPEG", quality=60)
+    assert data_utils.hamming_hex(h_a, data_utils.phash_file(near_copy)) <= 6
+
+    # Validation checks: valid, empty, unsupported format, corrupt, too small
+    assert data_utils.validate_image(img_a).valid is True
+
+    empty = tmp_path / "empty.jpg"
+    empty.write_bytes(b"")
+    assert data_utils.validate_image(empty).reason == "empty_file"
+
+    bmp = _make_distinct_image(tmp_path / "bad.bmp", seed=3, fmt="BMP")
+    assert data_utils.validate_image(bmp).reason == "invalid_format"
+
+    corrupt = tmp_path / "corrupt.jpg"
+    corrupt.write_bytes(b"not-a-valid-image-payload")
+    assert data_utils.validate_image(corrupt).reason == "decode_error"
+
+    tiny = _make_distinct_image(tmp_path / "tiny.jpg", seed=4, size=(64, 64))
+    assert data_utils.validate_image(tiny, minimum_size=128).reason == "too_small"
+
+
+def test_import_external_dataset_tracks_provenance_and_rejections(tmp_path: Path) -> None:
+    src = tmp_path / "external_src"
+    data_dir = tmp_path / "data"
+
+    _make_distinct_image(src / "fresh" / "apple_1.jpg", seed=11)
+    _make_distinct_image(src / "rotten" / "apple_2.png", seed=12, fmt="PNG")
+    (src / "fresh" / "corrupt.jpg").write_bytes(b"bad-bytes")
+    _make_distinct_image(src / "fresh" / "unsupported.bmp", seed=13, fmt="BMP")
+    _make_distinct_image(src / "fresh" / "too_small.jpg", seed=14, size=(50, 50))
+
+    # Missing license must raise ValueError
+    with pytest.raises(ValueError, match="license"):
+        import_dataset.import_external_dataset(
+            source=src,
+            name="bad_ds",
+            task="freshness",
+            source_url="https://example.org/ds",
+            license_name="",
+            data_dir=data_dir,
+        )
+
+    summary = import_dataset.import_external_dataset(
+        source=src,
+        name="ccby_apples",
+        task="freshness",
+        source_url="https://example.org/ccby-apples",
+        license_name="CC BY 4.0",
+        license_url="https://creativecommons.org/licenses/by/4.0/",
+        classes="fresh,rotten",
+        data_dir=data_dir,
+    )
+
+    assert summary["discovered"] == 5
+    assert summary["usable"] == 2
+    assert summary["rejected"] == 3
+
+    manifest = data_utils.read_manifest(data_dir / "manifests" / "apple_dataset_manifest.csv")
+    assert len(manifest) == 2
+    assert all(row["license"] == "CC BY 4.0" for row in manifest)
+    assert all(row["source_url"] == "https://example.org/ccby-apples" for row in manifest)
+    assert len({row["image_id"] for row in manifest}) == 2
+    assert data_utils.source_is_documented("ccby_apples", manifest_dir=data_dir / "manifests")
+
+    rejections = data_utils.read_csv(Path(summary["rejections_report"]))
+    reasons = {row["reason"] for row in rejections}
+    assert reasons == {"decode_error", "invalid_format", "too_small"}
+
+
+def test_import_custom_photos_never_auto_labels_and_separates_real_world_test(tmp_path: Path) -> None:
+    phone_dir = tmp_path / "phone_batch"
+    data_dir = tmp_path / "data"
+
+    _make_distinct_image(phone_dir / "fresh_looking.jpg", seed=21)
+    (phone_dir / "corrupt_phone.jpg").write_bytes(b"broken")
+
+    summary = import_custom_images.import_custom_photos(
+        source=phone_dir,
+        task="real_world_test",
+        variety="Honeycrisp",
+        data_dir=data_dir,
+    )
+    assert summary["imported"] == 1
+    assert summary["rejected"] == 1
+    assert "real_world_test" in summary["destination"]
+
+    manifest = data_utils.read_manifest(data_dir / "manifests" / "apple_dataset_manifest.csv")
+    assert len(manifest) == 1
+    row = manifest[0]
+    assert row["task"] == "real_world_test"
+    assert row["split"] == "real_world_test"
+    assert row["freshness_label"] == ""
+    assert row["defect_labels"] == ""
+    assert row["annotation_status"] == "unlabeled"
+    assert row["apple_variety"] == "Honeycrisp"
+    assert data_utils.source_is_documented("custom", manifest_dir=data_dir / "manifests")
+
+
+def test_validate_images_detects_invalid_and_moves_rejected(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    staging = data_dir / "staging" / "freshness" / "sample"
+    _make_distinct_image(staging / "ok.jpg", seed=31)
+    (staging / "corrupt.jpg").write_bytes(b"corrupt")
+    _make_distinct_image(staging / "bad.gif", seed=32, fmt="GIF")
+
+    summary = validate_images.validate_image_directory(
+        source=data_dir / "staging",
+        move_rejected=True,
+        data_dir=data_dir,
+    )
+    assert summary["valid"] == 1
+    assert summary["invalid"] == 2
+    assert Path(summary["report"]).is_file()
+    assert len(data_utils.read_csv(Path(summary["rejection_report"]))) == 2
+    assert (data_dir / "rejected" / "corrupt.jpg").is_file()
+    assert (data_dir / "rejected" / "bad.gif").is_file()
+    assert not (staging / "corrupt.jpg").exists()
+
+
+def test_deduplicate_exact_near_cross_split_leakage_and_preserves_review(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    img1 = _make_distinct_image(tmp_path / "img1.jpg", seed=41)
+    img1_exact = tmp_path / "img1_exact.jpg"
+    img1_exact.write_bytes(img1.read_bytes())
+
+    img1_near = tmp_path / "img1_near.jpg"
+    with Image.open(img1) as opened:
+        opened.save(img1_near, format="JPEG", quality=55)
+
+    img2 = _make_distinct_image(tmp_path / "img2.jpg", seed=42)
+
+    rows = [
+        {
+            "image_id": "id-train-1",
+            "task": "freshness",
+            "source_dataset": "src_a",
+            "sha256": data_utils.sha256_file(img1),
+            "perceptual_hash": data_utils.phash_file(img1),
+            "split": "train",
+        },
+        {
+            "image_id": "id-val-exact",
+            "task": "freshness",
+            "source_dataset": "src_b",
+            "sha256": data_utils.sha256_file(img1_exact),
+            "perceptual_hash": data_utils.phash_file(img1_exact),
+            "split": "val",
+        },
+        {
+            "image_id": "id-train-near",
+            "task": "freshness",
+            "source_dataset": "src_a",
+            "sha256": data_utils.sha256_file(img1_near),
+            "perceptual_hash": data_utils.phash_file(img1_near),
+            "split": "train",
+        },
+        {
+            "image_id": "id-test-clean",
+            "task": "freshness",
+            "source_dataset": "src_a",
+            "sha256": data_utils.sha256_file(img2),
+            "perceptual_hash": data_utils.phash_file(img2),
+            "split": "test",
+        },
+    ]
+    data_utils.append_manifest(rows, manifest_path=manifest_dir / "apple_dataset_manifest.csv")
+
+    first = deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert first["exact_duplicates"] == 1
+    assert first["near_duplicates"] >= 1
+    assert first["pending_near_duplicates"] >= 1
+    assert first["cross_split_leakage"] >= 1
+
+    # Mark all near-duplicate pairs as resolved and re-run -> resolved status must be preserved
+    near_rows = data_utils.read_csv(Path(first["near_duplicates_path"]))
+    for item in near_rows:
+        item["review_status"] = "resolved"
+    data_utils.write_csv(Path(first["near_duplicates_path"]), near_rows, deduplicate.NEAR_FIELDS)
+
+    second = deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert second["pending_near_duplicates"] == 0
+
+
+def test_normalize_labels_aliases_review_queue_and_human_resolution(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    rows = [
+        {"image_id": "i1", "task": "freshness", "source_dataset": "s1", "freshness_label": "fresh_apple"},
+        {"image_id": "i2", "task": "freshness", "source_dataset": "s1", "freshness_label": "rotten"},
+        {"image_id": "i3", "task": "freshness", "source_dataset": "s1", "freshness_label": "mixed_quality"},
+        {"image_id": "i4", "task": "freshness", "source_dataset": "s1", "freshness_label": ""},
+    ]
+    data_utils.append_manifest(rows, manifest_path=manifest_dir / "apple_dataset_manifest.csv")
+
+    r1 = normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert r1["normalized_count"] == 2
+    assert r1["needs_review_count"] == 2
+
+    # Re-run before review: original_label ("mixed_quality") must NOT be overwritten by "needs_review"
+    r2 = normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert r2["needs_review_count"] == 2
+    queue = {row["image_id"]: row for row in data_utils.read_csv(manifest_dir / "label_review.csv")}
+    assert queue["i3"]["original_label"] == "mixed_quality"
+    assert queue["i4"]["original_label"] == ""
+
+    # Simulate human resolving i3 -> "overripe"
+    queue["i3"]["suggested_label"] = "overripe"
+    queue["i3"]["review_status"] = "resolved"
+    data_utils.write_csv(manifest_dir / "label_review.csv", list(queue.values()), normalize_labels.REVIEW_FIELDS)
+
+    r3 = normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert r3["resolved_from_queue"] == 1
+    assert r3["needs_review_count"] == 1
+    updated = {row["image_id"]: row for row in data_utils.read_manifest(manifest_dir / "apple_dataset_manifest.csv")}
+    assert updated["i1"]["freshness_label"] == "fresh"
+    assert updated["i2"]["freshness_label"] == "decayed"
+    assert updated["i3"]["freshness_label"] == "overripe"
+    assert updated["i3"]["annotation_status"] == "labeled"
+    assert updated["i4"]["freshness_label"] == "needs_review"
+
+
+def test_validate_annotations_and_preview_generation(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "apple_defects"
+    artifacts_dir = tmp_path / "artifacts"
+
+    img = _make_distinct_image(dataset_root / "images" / "train" / "ok_01.jpg", seed=51)
+    lbl = dataset_root / "labels" / "train" / "ok_01.txt"
+    lbl.parent.mkdir(parents=True, exist_ok=True)
+    lbl.write_text(
+        "0 0.1 0.1 0.9 0.1 0.9 0.9 0.1 0.9\n"
+        "3 0.25 0.25 0.45 0.25 0.45 0.45 0.25 0.45\n",
+        encoding="utf-8",
+    )
+
+    ok_summary = validate_annotations.validate_yolo_annotations(
+        dataset_root=dataset_root,
+        artifacts_dir=artifacts_dir,
+    )
+    assert ok_summary["valid"] is True
+    assert ok_summary["images_checked"] == 1
+    assert ok_summary["class_instance_counts"]["apple"] == 1
+    assert ok_summary["class_instance_counts"]["bruise"] == 1
+
+    # Preview generation must render readable JPEG without OpenCV
+    preview_summary = preview_annotations.generate_annotation_previews(
+        dataset_root=dataset_root,
+        count=5,
+        artifacts_dir=artifacts_dir,
+    )
+    assert preview_summary["generated"] == 1
+    preview_img = Path(preview_summary["files"][0])
+    assert preview_img.is_file()
+    with Image.open(preview_img) as opened:
+        assert opened.size == (160, 160)
+
+    # Inject orphan label + missing apple polygon + out-of-range coord
+    (dataset_root / "labels" / "train" / "orphan.txt").write_text(
+        "0 0.1 0.1 0.8 0.1 0.8 0.8\n", encoding="utf-8"
+    )
+    _make_distinct_image(dataset_root / "images" / "val" / "bad_01.jpg", seed=52)
+    bad_lbl = dataset_root / "labels" / "val" / "bad_01.txt"
+    bad_lbl.parent.mkdir(parents=True, exist_ok=True)
+    bad_lbl.write_text("99 0.1 0.1 1.4 0.1 0.4 0.4\n", encoding="utf-8")
+
+    bad_summary = validate_annotations.validate_yolo_annotations(
+        dataset_root=dataset_root,
+        artifacts_dir=artifacts_dir,
+    )
+    assert bad_summary["valid"] is False
+    assert bad_summary["orphan_label_count"] == 1
+    assert bad_summary["critical_error_count"] >= 2
+    assert img.is_file()
+
+
+def test_prepare_all_data_readiness_gate_blocks_incomplete_and_passes_complete_fixture(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    # 1. Empty workspace MUST be rejected
+    empty_res = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=2,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+    )
+    assert empty_res["ready_for_training"] is False
+    assert len(empty_res["blockers"]) >= 5
+    assert Path(empty_res["readiness_report_path"]).is_file()
+
+    # 2. Populate complete, leakage-free synthetic fixture
+    (manifest_dir / "dataset_version.json").write_text(
+        json.dumps({"version": "test-v1", "split_seed": 42}), encoding="utf-8"
+    )
+
+    seed_counter = 1000
+    # Import freshness images for all 4 classes across train/val/test
+    for split in ("train", "val", "test"):
+        src_split = tmp_path / f"src_fresh_{split}"
+        for cls in data_utils.FRESHNESS_CLASSES:
+            seed_counter += 1
+            img_path = _make_distinct_image(src_split / cls / f"{cls}_{split}_{seed_counter}.jpg", seed=seed_counter)
+            # Also place into processed/apple_freshness/<split>/<cls>/
+            proc_dest = data_dir / "processed" / "apple_freshness" / split / cls / img_path.name
+            proc_dest.parent.mkdir(parents=True, exist_ok=True)
+            proc_dest.write_bytes(img_path.read_bytes())
+
+        import_dataset.import_external_dataset(
+            source=src_split,
+            name=f"synth_fresh_{split}",
+            task="freshness",
+            source_url="https://example.org/synth-fresh",
+            license_name="CC BY 4.0",
+            split=split,
+            data_dir=data_dir,
+            manifest_dir=manifest_dir,
+        )
+
+    # Populate processed/apple_defects/{train,val,test} with valid polygons covering all 9 classes
+    all_defect_lines = [
+        "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
+        *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+    ]
+    for split in ("train", "val", "test"):
+        seed_counter += 1
+        img_dest = data_dir / "processed" / "apple_defects" / "images" / split / f"seg_{split}.jpg"
+        lbl_dest = data_dir / "processed" / "apple_defects" / "labels" / split / f"seg_{split}.txt"
+        _make_distinct_image(img_dest, seed=seed_counter)
+        lbl_dest.parent.mkdir(parents=True, exist_ok=True)
+        lbl_dest.write_text("\n".join(all_defect_lines) + "\n", encoding="utf-8")
+
+    # Import separate real-world phone test images (distinct seeds -> zero leakage)
+    rw_src = tmp_path / "rw_phone"
+    for _ in range(2):
+        seed_counter += 1
+        _make_distinct_image(rw_src / f"phone_{seed_counter}.jpg", seed=seed_counter)
+    import_custom_images.import_custom_photos(
+        source=rw_src,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    ready_res = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+    )
+    assert ready_res["ready_for_training"] is True, f"Unexpected blockers: {ready_res['blockers']}"
+    assert ready_res["blockers"] == []
+
+    # 3. Inject cross-split leakage (copy a train image into real_world_test) -> MUST fail gate!
+    leaked_src = next((data_dir / "processed" / "apple_freshness" / "train" / "fresh").glob("*.jpg"))
+    (data_dir / "real_world_test" / "custom" / "leaked_copy.jpg").write_bytes(leaked_src.read_bytes())
+
+    leaked_res = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+    )
+    assert leaked_res["ready_for_training"] is False
+    assert leaked_res["validation_checks"]["cross_split_leakage"] >= 1
+    assert any("leakage" in b.lower() for b in leaked_res["blockers"])
+
+
+def test_prepare_all_data_cli_refuses_incomplete_repository() -> None:
+    """Verify running the real CLI readiness gate refuses readiness when mandatory data is missing."""
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "training" / "prepare_all_data.py")],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 3
+    assert "DATASET READY FOR TRAINING: NO" in proc.stdout
+    assert "BLOCKERS:" in proc.stdout

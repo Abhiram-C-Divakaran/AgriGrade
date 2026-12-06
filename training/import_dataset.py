@@ -4,26 +4,27 @@ import argparse
 from datetime import date
 from pathlib import Path
 import shutil
+import sys
+from typing import Any
 
-from data_utils import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from training.data_utils import (
     DATA_DIR,
     MANIFEST_DIR,
     append_manifest,
     ensure_dirs,
-    iter_images,
-    load_source_registry,
+    iter_candidate_files,
     phash_file,
+    safe_relative_path,
     sha256_file,
     stable_image_id,
+    upsert_source_registry,
     validate_image,
     write_csv,
 )
-
-SOURCE_FIELDS = [
-    "dataset_name", "task", "source_url", "license", "license_url",
-    "download_date", "original_image_count", "usable_image_count",
-    "classes_available", "notes",
-]
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,20 +37,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--license-url", default="")
     parser.add_argument("--classes", default="")
     parser.add_argument("--notes", default="")
+    parser.add_argument("--split", default="", choices=["", "train", "val", "test"])
+    parser.add_argument("--minimum-size", type=int, default=128)
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-    ensure_dirs()
-    if not args.source.exists():
-        raise FileNotFoundError(args.source)
-    if not args.license.strip() or not args.source_url.strip():
+def import_external_dataset(
+    source: Path,
+    name: str,
+    task: str,
+    source_url: str,
+    license_name: str,
+    license_url: str = "",
+    classes: str = "",
+    notes: str = "",
+    split: str = "",
+    minimum_size: int = 128,
+    data_dir: Path = DATA_DIR,
+    manifest_dir: Path | None = None,
+) -> dict[str, Any]:
+    resolved_manifest_dir = manifest_dir or (data_dir / "manifests")
+    ensure_dirs(data_dir=data_dir, manifest_dir=resolved_manifest_dir)
+
+    if not source.exists():
+        raise FileNotFoundError(source)
+    if not license_name.strip() or not source_url.strip():
         raise ValueError("A documented source URL and license are required before importing data.")
 
-    staging_root = DATA_DIR / "staging" / args.task / args.name
+    staging_root = data_dir / "staging" / task / name
     staging_root.mkdir(parents=True, exist_ok=True)
-    rejected_root = DATA_DIR / "rejected" / args.name
+    rejected_root = data_dir / "rejected" / name
     rejected_root.mkdir(parents=True, exist_ok=True)
 
     rows: list[dict[str, str]] = []
@@ -57,20 +74,29 @@ def main() -> None:
     discovered = 0
     usable = 0
 
-    for path in iter_images(args.source):
+    for path in iter_candidate_files(source):
         discovered += 1
-        validation = validate_image(path)
+        validation = validate_image(path, minimum_size=minimum_size)
         if not validation.valid:
-            rejection_rows.append({"path": str(path), "reason": validation.reason})
+            rejection_rows.append(
+                {
+                    "path": str(path),
+                    "reason": validation.reason,
+                    "source_dataset": name,
+                }
+            )
             try:
-                shutil.copy2(path, rejected_root / path.name)
+                target_rej = rejected_root / path.name
+                if target_rej.exists():
+                    target_rej = rejected_root / f"{discovered:06d}_{path.name}"
+                shutil.copy2(path, target_rej)
             except Exception:
                 pass
             continue
 
         exact = sha256_file(path)
         visual = phash_file(path)
-        image_id = stable_image_id(args.name, exact)
+        image_id = stable_image_id(name, exact)
         suffix = path.suffix.lower()
         destination = staging_root / f"{image_id}{suffix}"
         if not destination.exists():
@@ -78,60 +104,94 @@ def main() -> None:
 
         freshness_label = ""
         annotation_status = "unlabeled"
-        if args.task == "freshness":
+        if task == "freshness":
             parent_label = path.parent.name.lower().strip().replace(" ", "_")
             freshness_label = parent_label
             annotation_status = "needs_review"
 
-        rows.append({
-            "image_id": image_id,
-            "original_filename": path.name,
-            "current_path": str(destination.relative_to(DATA_DIR.parent)),
-            "task": args.task,
-            "source_dataset": args.name,
-            "source_url": args.source_url,
-            "license": args.license,
-            "apple_variety": "",
-            "freshness_label": freshness_label,
-            "defect_labels": "",
-            "annotation_status": annotation_status,
-            "width": str(validation.width),
-            "height": str(validation.height),
-            "file_size": str(validation.file_size),
-            "sha256": exact,
-            "perceptual_hash": visual,
-            "split": "",
-            "is_augmented": "false",
-            "parent_image_id": "",
-            "rejection_reason": "",
-            "notes": "",
-        })
+        rows.append(
+            {
+                "image_id": image_id,
+                "original_filename": path.name,
+                "current_path": safe_relative_path(destination, data_dir.parent),
+                "task": task,
+                "source_dataset": name,
+                "source_url": source_url.strip(),
+                "license": license_name.strip(),
+                "apple_variety": "",
+                "freshness_label": freshness_label,
+                "defect_labels": "",
+                "annotation_status": annotation_status,
+                "width": str(validation.width),
+                "height": str(validation.height),
+                "file_size": str(validation.file_size),
+                "sha256": exact,
+                "perceptual_hash": visual,
+                "split": split,
+                "is_augmented": "false",
+                "parent_image_id": "",
+                "rejection_reason": "",
+                "notes": notes,
+            }
+        )
         usable += 1
 
-    append_manifest(rows)
-    write_csv(MANIFEST_DIR / f"rejections_{args.name}.csv", rejection_rows, ["path", "reason"])
+    manifest_path = resolved_manifest_dir / "apple_dataset_manifest.csv"
+    append_manifest(rows, manifest_path=manifest_path)
 
-    registry = load_source_registry()
-    registry = [row for row in registry if row.get("dataset_name") != args.name]
-    registry.append({
-        "dataset_name": args.name,
-        "task": args.task,
-        "source_url": args.source_url,
-        "license": args.license,
-        "license_url": args.license_url,
-        "download_date": date.today().isoformat(),
-        "original_image_count": str(discovered),
-        "usable_image_count": str(usable),
-        "classes_available": args.classes,
-        "notes": args.notes,
-    })
-    write_csv(MANIFEST_DIR / "dataset_sources.csv", registry, SOURCE_FIELDS)
+    rejections_report = resolved_manifest_dir / f"rejections_{name}.csv"
+    write_csv(rejections_report, rejection_rows, ["path", "reason", "source_dataset"])
 
-    print(f"Imported dataset: {args.name}")
-    print(f"Discovered images: {discovered}")
-    print(f"Usable images: {usable}")
-    print(f"Rejected images: {discovered - usable}")
-    print(f"Staging path: {staging_root}")
+    upsert_source_registry(
+        {
+            "dataset_name": name,
+            "task": task,
+            "source_url": source_url.strip(),
+            "license": license_name.strip(),
+            "license_url": license_url.strip(),
+            "download_date": date.today().isoformat(),
+            "original_image_count": str(discovered),
+            "usable_image_count": str(usable),
+            "classes_available": classes,
+            "notes": notes,
+        },
+        manifest_dir=resolved_manifest_dir,
+    )
+
+    return {
+        "dataset_name": name,
+        "task": task,
+        "discovered": discovered,
+        "usable": usable,
+        "rejected": discovered - usable,
+        "staging_path": str(staging_root),
+        "rejections_report": str(rejections_report),
+        "manifest_path": str(manifest_path),
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    summary = import_external_dataset(
+        source=args.source,
+        name=args.name,
+        task=args.task,
+        source_url=args.source_url,
+        license_name=args.license,
+        license_url=args.license_url,
+        classes=args.classes,
+        notes=args.notes,
+        split=args.split,
+        minimum_size=args.minimum_size,
+        data_dir=DATA_DIR,
+        manifest_dir=MANIFEST_DIR,
+    )
+    print(f"Imported dataset: {summary['dataset_name']}")
+    print(f"Discovered images: {summary['discovered']}")
+    print(f"Usable images: {summary['usable']}")
+    print(f"Rejected images: {summary['rejected']}")
+    print(f"Staging path: {summary['staging_path']}")
+    print(f"Rejections report: {summary['rejections_report']}")
 
 
 if __name__ == "__main__":

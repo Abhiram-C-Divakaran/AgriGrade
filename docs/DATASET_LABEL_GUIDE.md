@@ -27,3 +27,9 @@ These labels describe visible condition only. They do not diagnose a pathogen or
 3. Keep augmented/derived versions grouped with the same original image ID.
 4. Do not place near-identical images across train/validation/test.
 5. Maintain a completely held-out real-world phone-photo test set.
+
+## Manual review queue workflow
+1. Run `python training/normalize_labels.py`.
+2. Open `data/manifests/label_review.csv` to inspect every image whose source label was blank or ambiguous (e.g., `good`, `bad`, `mixed`, `unripe`).
+3. For each reviewed image, fill `suggested_label` with one canonical class (`fresh`, `ripe`, `overripe`, or `decayed`) and change `review_status` from `pending` to `resolved`.
+4. Re-run `python training/normalize_labels.py` to apply the human-approved labels back into `data/manifests/apple_dataset_manifest.csv` without overwriting unreviewed entries.

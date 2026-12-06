@@ -3,8 +3,20 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import shutil
+import sys
+from typing import Any
 
-from data_utils import DATA_DIR, MANIFEST_DIR, iter_images, validate_image, write_csv
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from training.data_utils import (
+    DATA_DIR,
+    MANIFEST_DIR,
+    iter_candidate_files,
+    validate_image,
+    write_csv,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -15,40 +27,74 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def validate_image_directory(
+    source: Path = DATA_DIR / "staging",
+    minimum_size: int = 128,
+    move_rejected: bool = False,
+    data_dir: Path = DATA_DIR,
+    manifest_dir: Path | None = None,
+) -> dict[str, Any]:
+    resolved_manifest_dir = manifest_dir or (data_dir / "manifests")
     rows: list[dict[str, str]] = []
+    rejected_rows: list[dict[str, str]] = []
     valid = 0
     invalid = 0
 
-    for path in iter_images(args.source):
-        result = validate_image(path, args.minimum_size)
-        rows.append({
+    for idx, path in enumerate(iter_candidate_files(source), start=1):
+        result = validate_image(path, minimum_size)
+        entry = {
             "path": str(path),
             "valid": str(result.valid).lower(),
             "reason": result.reason,
             "width": str(result.width),
             "height": str(result.height),
             "file_size": str(result.file_size),
-        })
+        }
+        rows.append(entry)
         if result.valid:
             valid += 1
         else:
             invalid += 1
-            if args.move_rejected:
-                destination = DATA_DIR / "rejected" / path.name
+            rejected_rows.append(entry)
+            if move_rejected:
+                destination = data_dir / "rejected" / path.name
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                if destination.exists():
+                    destination = data_dir / "rejected" / f"{idx:06d}_{path.name}"
                 try:
                     shutil.move(str(path), destination)
                 except Exception as exc:
                     print(f"WARNING: could not move {path}: {exc}")
 
-    report = MANIFEST_DIR / "image_validation_report.csv"
-    write_csv(report, rows, ["path", "valid", "reason", "width", "height", "file_size"])
-    print(f"Valid images: {valid}")
-    print(f"Invalid images: {invalid}")
-    print(f"Report: {report}")
-    if invalid:
+    report = resolved_manifest_dir / "image_validation_report.csv"
+    rejection_report = resolved_manifest_dir / "image_rejections.csv"
+    fieldnames = ["path", "valid", "reason", "width", "height", "file_size"]
+    write_csv(report, rows, fieldnames)
+    write_csv(rejection_report, rejected_rows, fieldnames)
+
+    return {
+        "source": str(source),
+        "valid": valid,
+        "invalid": invalid,
+        "report": str(report),
+        "rejection_report": str(rejection_report),
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    summary = validate_image_directory(
+        source=args.source,
+        minimum_size=args.minimum_size,
+        move_rejected=args.move_rejected,
+        data_dir=DATA_DIR,
+        manifest_dir=MANIFEST_DIR,
+    )
+    print(f"Valid images: {summary['valid']}")
+    print(f"Invalid images: {summary['invalid']}")
+    print(f"Report: {summary['report']}")
+    if summary["invalid"]:
+        print(f"Rejection report: {summary['rejection_report']}")
         raise SystemExit(2)
 
 

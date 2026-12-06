@@ -50,6 +50,16 @@ jobs:
             ml_backend/main.py \
             ml_backend/analyzer.py \
             ml_backend/scoring.py \
+            training/data_utils.py \
+            training/import_dataset.py \
+            training/import_custom_images.py \
+            training/validate_images.py \
+            training/deduplicate.py \
+            training/normalize_labels.py \
+            training/validate_annotations.py \
+            training/preview_annotations.py \
+            training/dataset_report.py \
+            training/prepare_all_data.py \
             training/prepare_classifier_dataset.py \
             training/organize_downloaded_dataset.py \
             training/convert_labelme_to_yolo_seg.py \
@@ -63,6 +73,7 @@ jobs:
             tests/test_scoring.py \
             tests/test_ml_api.py \
             tests/test_training_validation.py \
+            tests/test_phase3_dataset_pipeline.py \
             tests/test_api_integration.py \
             tests/test_real_models_integration.py
 
