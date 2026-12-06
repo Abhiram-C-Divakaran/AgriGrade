@@ -103,11 +103,27 @@ def import_external_dataset(
             shutil.copy2(path, destination)
 
         freshness_label = ""
+        defect_labels = ""
         annotation_status = "unlabeled"
         if task == "freshness":
             parent_label = path.parent.name.lower().strip().replace(" ", "_")
             freshness_label = parent_label
             annotation_status = "needs_review"
+        elif task == "defects":
+            # Stage matching YOLO polygon label (.txt) if present beside the image or in a sibling labels/ folder.
+            label_candidates = [
+                path.with_suffix(".txt"),
+                path.parent / "labels" / f"{path.stem}.txt",
+                path.parent.parent / "labels" / f"{path.stem}.txt",
+            ]
+            matched_label = next((c for c in label_candidates if c.is_file()), None)
+            if matched_label is not None:
+                staged_labels_dir = staging_root / "labels"
+                staged_labels_dir.mkdir(parents=True, exist_ok=True)
+                staged_lbl = staged_labels_dir / f"{image_id}.txt"
+                if not staged_lbl.exists():
+                    shutil.copy2(matched_label, staged_lbl)
+                annotation_status = "annotated"
 
         rows.append(
             {
@@ -120,7 +136,7 @@ def import_external_dataset(
                 "license": license_name.strip(),
                 "apple_variety": "",
                 "freshness_label": freshness_label,
-                "defect_labels": "",
+                "defect_labels": defect_labels,
                 "annotation_status": annotation_status,
                 "width": str(validation.width),
                 "height": str(validation.height),

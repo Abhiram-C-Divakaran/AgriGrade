@@ -18,6 +18,7 @@ from training import (
     normalize_labels,
     prepare_all_data,
     preview_annotations,
+    split_dataset,
     validate_annotations,
     validate_images,
 )
@@ -457,3 +458,202 @@ def test_prepare_all_data_cli_refuses_incomplete_repository() -> None:
     assert proc.returncode == 3
     assert "DATASET READY FOR TRAINING: NO" in proc.stdout
     assert "BLOCKERS:" in proc.stdout
+
+
+def test_split_dataset_keeps_clusters_together_and_blocks_real_world_overlap(tmp_path: Path) -> None:
+    """Verify cluster-atomic train/val/test splitting prevents parent/near-duplicate/real-world leakage."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    src_fresh = tmp_path / "src_fresh"
+    # Create 5 distinct fresh images + 1 near-duplicate recompressed copy + 1 ambiguous label
+    base_img = _make_distinct_image(src_fresh / "fresh" / "orig_0.jpg", seed=300)
+    near_img = src_fresh / "fresh" / "orig_0_recomp.jpg"
+    with Image.open(base_img) as opened:
+        opened.save(near_img, format="JPEG", quality=58)
+
+    for idx in range(1, 5):
+        _make_distinct_image(src_fresh / "fresh" / f"fresh_{idx}.jpg", seed=300 + idx)
+    # Create an image that also appears in real_world_test -> must be excluded from train/val/test
+    rw_overlap = _make_distinct_image(src_fresh / "fresh" / "rw_overlap.jpg", seed=399)
+    _make_distinct_image(src_fresh / "uncertain_mix" / "ambiguous.jpg", seed=398)
+
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="cluster_test",
+        task="freshness",
+        source_url="https://example.org/cluster-test",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # Import an exact byte-for-byte duplicate from a second source -> tests cross-source exact dedup
+    src_dup = tmp_path / "src_fresh_b"
+    (src_dup / "fresh").mkdir(parents=True)
+    (src_dup / "fresh" / "orig_0_exact.jpg").write_bytes(base_img.read_bytes())
+    import_dataset.import_external_dataset(
+        source=src_dup,
+        name="cluster_test_b",
+        task="freshness",
+        source_url="https://example.org/cluster-test-b",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # Import overlapping image into real_world_test
+    rw_src = tmp_path / "rw_src"
+    rw_src.mkdir(parents=True)
+    (rw_src / "rw_overlap.jpg").write_bytes(rw_overlap.read_bytes())
+    import_custom_images.import_custom_photos(
+        source=rw_src,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # Link one image to another via parent_image_id to test augmentation-family grouping
+    manifest_path = manifest_dir / "apple_dataset_manifest.csv"
+    rows = data_utils.read_manifest(manifest_path)
+    fresh_rows = [r for r in rows if r["original_filename"].startswith("fresh_")]
+    parent_id = fresh_rows[0]["image_id"]
+    child_id = fresh_rows[1]["image_id"]
+    for r in rows:
+        if r["image_id"] == child_id:
+            r["is_augmented"] = "true"
+            r["parent_image_id"] = parent_id
+    data_utils.write_manifest(rows, manifest_path=manifest_path)
+
+    deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    split_res = split_dataset.split_staged_datasets(
+        task="freshness",
+        seed=42,
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+    assert split_res["skipped_exact_duplicates"] == 1
+    assert split_res["skipped_real_world_overlap"] == 1
+    assert split_res["skipped_unreviewed_or_invalid"] == 1
+    assert sum(split_res["freshness_splits"].values()) == 6
+
+    # Verify parent & child landed in the exact same split, and orig_0 + orig_0_recomp landed in the exact same split!
+    updated = {r["image_id"]: r for r in data_utils.read_manifest(manifest_path)}
+    assert updated[parent_id]["split"] == updated[child_id]["split"]
+    assert updated[parent_id]["split"] in {"train", "val", "test"}
+
+    by_orig = {r["original_filename"]: r for r in updated.values() if r["task"] == "freshness"}
+    assert by_orig["orig_0.jpg"]["split"] == by_orig["orig_0_recomp.jpg"]["split"]
+    assert by_orig["rw_overlap.jpg"]["split"] == ""
+    assert by_orig["ambiguous.jpg"]["split"] == ""
+
+    # Confirm deduplicate finds 0 cross-split leakage after splitting!
+    post_dedup = deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert post_dedup["cross_split_leakage"] == 0
+
+
+def test_full_end_to_end_phase3_pipeline_from_import_to_readiness_yes(tmp_path: Path) -> None:
+    """Exercise every Phase 3 step end-to-end with zero manual file copying into processed/."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    # 1. Prepare external freshness source (3 distinct images per canonical class = 12 images)
+    seed = 500
+    src_fresh = tmp_path / "ext_fresh"
+    for cls in data_utils.FRESHNESS_CLASSES:
+        for i in range(3):
+            seed += 1
+            _make_distinct_image(src_fresh / cls / f"{cls}_{i}.jpg", seed=seed)
+
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="ext_apple_freshness",
+        task="freshness",
+        source_url="https://example.org/ext-fresh",
+        license_name="CC BY 4.0",
+        classes="fresh,ripe,overripe,decayed",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # 2. Prepare external defect segmentation source (3 distinct images with 9-class YOLO polygons)
+    src_def = tmp_path / "ext_defects"
+    all_lines = "\n".join(
+        [
+            "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
+            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+        ]
+    ) + "\n"
+    for i in range(3):
+        seed += 1
+        img_p = _make_distinct_image(src_def / "images" / f"apple_def_{i}.jpg", seed=seed)
+        lbl_p = src_def / "labels" / f"apple_def_{i}.txt"
+        lbl_p.parent.mkdir(parents=True, exist_ok=True)
+        lbl_p.write_text(all_lines, encoding="utf-8")
+        assert img_p.is_file()
+
+    import_dataset.import_external_dataset(
+        source=src_def / "images",
+        name="ext_apple_defects",
+        task="defects",
+        source_url="https://example.org/ext-defects",
+        license_name="CC BY 4.0",
+        classes=",".join(data_utils.DEFECT_CLASSES),
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # 3. Import separate held-out real-world phone photos
+    rw_dir = tmp_path / "phone_holdout"
+    for i in range(2):
+        seed += 1
+        _make_distinct_image(rw_dir / f"phone_{i}.jpg", seed=seed)
+    import_custom_images.import_custom_photos(
+        source=rw_dir,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # 4. Run validation, deduplication, label normalization, cluster splitting, and annotation preview
+    assert validate_images.validate_image_directory(source=data_dir / "staging", data_dir=data_dir)["invalid"] == 0
+    assert deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)["cross_split_leakage"] == 0
+    assert normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)["needs_review_count"] == 0
+
+    split_out = split_dataset.split_staged_datasets(
+        task="all",
+        seed=42,
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+    assert sum(split_out["freshness_splits"].values()) == 12
+    assert all(split_out["freshness_splits"][s] == 4 for s in ("train", "val", "test"))
+    assert split_out["defect_splits"] == {"train": 1, "val": 1, "test": 1}
+
+    previews = preview_annotations.generate_annotation_previews(
+        dataset_root=data_dir / "processed" / "apple_defects",
+        count=3,
+        artifacts_dir=artifacts_dir,
+    )
+    assert previews["generated"] == 3
+
+    # 5. Run readiness gate -> must pass cleanly with zero blockers!
+    readiness = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+    )
+    assert readiness["ready_for_training"] is True, f"Unexpected blockers: {readiness['blockers']}"
+    assert readiness["blockers"] == []
+    assert Path(readiness["readiness_report_path"]).is_file()
+    assert Path(split_out["version_path"]).is_file()
+

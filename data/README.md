@@ -100,20 +100,25 @@ python training/normalize_labels.py
 
 ---
 
-## 3. Freshness Classification Splits (`EfficientNet-B0`)
+## 3. Leakage-Free Train / Validation / Test Splitting (`split_dataset.py`)
 
-Prepare deduplicated `70% / 15% / 15%` (seed `42`) splits under `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/`:
+Split validated, deduplicated, human-reviewed images from `data/manifests/apple_dataset_manifest.csv` into `70% / 15% / 15%` (seed `42`) folders ready for **EfficientNet-B0** and **YOLO11-seg**:
 
 ```bash
-python training/validate_freshness_dataset.py --mode raw
-python training/prepare_classifier_dataset.py
-python training/validate_freshness_dataset.py --mode processed
+python training/split_dataset.py --task all --seed 42
+# Or split one task at a time:
+python training/split_dataset.py --task freshness
+python training/split_dataset.py --task defects --defect-labels-dir path/to/yolo_labels
 ```
 
-Outputs:
-- `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/`
-- `data/processed/apple_freshness_manifest.csv`
-- `data/processed/apple_freshness_provenance.json`
+Leakage guarantees enforced by `training/split_dataset.py`:
+- Uses Union-Find clustering to keep `parent_image_id` augmentation families and near-duplicate pHash clusters in the **same split**.
+- Excludes exact SHA-256 duplicates, rejected rows, `needs_review` / unlabeled rows, and any image overlapping `data/real_world_test/`.
+- Writes `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/` and `data/processed/apple_defects/{images,labels}/{train,val,test}/`, updates the `split` column in `apple_dataset_manifest.csv`, and refreshes `dataset_version.json`.
+
+See [docs/DATASET_MANIFEST_GUIDE.md](../docs/DATASET_MANIFEST_GUIDE.md) for the complete column-by-column manifest and QA report schema.
+
+*(Alternative folder-only classifier preparation from `data/raw/apple_freshness/` remains available via `python training/prepare_classifier_dataset.py` and `python training/validate_freshness_dataset.py`.)*
 
 ---
 
