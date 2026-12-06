@@ -1,0 +1,11 @@
+# Lightweight dependencies required to run the FastAPI ML service readiness API
+# and the complete Python unit + Express/FastAPI integration test suite without
+# downloading large PyTorch/Ultralytics GPU/CPU training wheels.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pillow>=10.4
+numpy>=1.26
+pyyaml>=6.0
+pytest>=8.0
+httpx>=0.27

@@ -27,9 +27,13 @@ export default function Home() {
                 <Camera className="w-5 h-5" />
                 Grade Produce
               </Link>
-              <button className="w-full sm:w-auto bg-white border border-slate-200 hover:border-emerald-200 hover:bg-emerald-50 text-slate-700 px-8 py-4 rounded-xl text-lg font-medium transition-all flex items-center justify-center gap-2">
-                View Demo
-              </button>
+              <Link
+                to="/dashboard"
+                className="w-full sm:w-auto bg-white border border-slate-200 hover:border-emerald-200 hover:bg-emerald-50 text-slate-700 px-8 py-4 rounded-xl text-lg font-medium transition-all flex items-center justify-center gap-2"
+              >
+                View Dashboard
+                <ArrowRight className="w-5 h-5" />
+              </Link>
             </div>
           </div>
         </div>

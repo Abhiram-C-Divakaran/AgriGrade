@@ -1,0 +1,85 @@
+name: AgriGrade CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    name: Build, Lint, Frontend & Python Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Node dependencies
+        run: npm install
+
+      - name: Run TypeScript lint
+        run: npm run lint
+
+      - name: Run production build (frontend + Express server bundle)
+        run: npm run build
+
+      - name: Run frontend storage, analytics & route tests
+        run: npm run test:frontend
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: ml_backend/requirements-test.txt
+
+      - name: Install Python test & FastAPI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ml_backend/requirements-test.txt
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile \
+            ml_backend/main.py \
+            ml_backend/analyzer.py \
+            ml_backend/scoring.py \
+            training/prepare_classifier_dataset.py \
+            training/organize_downloaded_dataset.py \
+            training/convert_labelme_to_yolo_seg.py \
+            training/validate_freshness_dataset.py \
+            training/validate_defects_dataset.py \
+            training/validate_real_world.py \
+            training/train_freshness.py \
+            training/evaluate_freshness.py \
+            training/train_defects.py \
+            training/evaluate_defects.py \
+            tests/test_scoring.py \
+            tests/test_ml_api.py \
+            tests/test_training_validation.py \
+            tests/test_api_integration.py \
+            tests/test_real_models_integration.py
+
+      - name: Run Python unit tests
+        run: |
+          python -m pytest tests/test_scoring.py -v
+          python -m pytest tests/test_training_validation.py -v
+          python -m pytest tests/test_ml_api.py -v
+
+      - name: Run Express + FastAPI integration tests (requires built dist/server.cjs)
+        env:
+          ANALYSIS_PROVIDER: gemini
+          GEMINI_API_KEY: ""
+        run: python -m pytest tests/test_api_integration.py -v
+
+      - name: Run complete lightweight pytest suite (excludes real trained-model tests)
+        env:
+          ANALYSIS_PROVIDER: gemini
+          GEMINI_API_KEY: ""
+        run: python -m pytest tests/ --ignore=tests/test_real_models_integration.py -v
