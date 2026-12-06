@@ -2,6 +2,26 @@
 
 Large model weights (`*.pt`, `*.pth`, `*.onnx`) are intentionally excluded from Git via `.gitignore` to keep the repository lightweight.
 
+## Pre-Training Dataset Readiness Gate (Phase 3 Prerequisite)
+
+Do **not** launch final production training for either checkpoint until the conservative Phase 3 dataset readiness gate passes:
+
+```bash
+python training/prepare_all_data.py
+```
+
+Proceed to model training only when the command exits `0` and prints `DATASET READY FOR TRAINING: YES` (confirming `>= 1,000` unique originals per freshness class, `>= 3,000` `apple` foreground masks, all 8 defect polygon minimums, `>= 200` held-out real-world phone photos, zero unresolved label/duplicate reviews, valid annotations, and zero cross-split leakage). See [data/README.md](../data/README.md) for dataset ingestion, review workflows, and readiness report interpretation.
+
+Once the dataset gate passes, run training and evaluation in order:
+
+```bash
+python training/train_freshness.py
+python training/evaluate_freshness.py
+python training/train_defects.py
+python training/evaluate_defects.py
+python training/validate_real_world.py --csv data/real_world_test/ground_truth.csv
+```
+
 ## Expected Checkpoint Locations
 
 Default paths loaded by [ml_backend/analyzer.py](../ml_backend/analyzer.py):

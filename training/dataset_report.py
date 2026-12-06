@@ -83,18 +83,29 @@ def generate_dataset_report(
     freshness: Counter = Counter()
     splits: Counter = Counter()
     sources: Counter = Counter()
+    source_split_distribution: dict[str, dict[str, int]] = {}
     rejected = 0
     unlabeled = 0
 
     for row in manifest:
-        sources[row.get("source_dataset", "unknown") or "unknown"] += 1
-        splits[row.get("split", "unsplit") or "unsplit"] += 1
+        src_name = row.get("source_dataset", "unknown") or "unknown"
+        split_name = row.get("split", "unsplit") or "unsplit"
+        sources[src_name] += 1
+        splits[split_name] += 1
+        src_splits = source_split_distribution.setdefault(src_name, {})
+        src_splits[split_name] = src_splits.get(split_name, 0) + 1
         if row.get("task") == "freshness":
             freshness[row.get("freshness_label", "unlabeled") or "unlabeled"] += 1
         if row.get("rejection_reason"):
             rejected += 1
         if row.get("annotation_status") in {"", "unlabeled", "needs_review"}:
             unlabeled += 1
+
+    sources_spanning_multiple_splits = sorted(
+        src_name
+        for src_name, dist in source_split_distribution.items()
+        if sum(1 for s in ("train", "val", "test") if dist.get(s, 0) > 0) > 1
+    )
 
     validation_rows = read_csv(resolved_manifest_dir / "image_validation_report.csv")
     valid_images_checked = sum(1 for r in validation_rows if r.get("valid", "").lower() == "true")
@@ -131,6 +142,8 @@ def generate_dataset_report(
         "freshness_imbalance_ratio": imbalance_ratio,
         "split_counts": dict(splits),
         "source_counts": dict(sources),
+        "source_split_distribution": source_split_distribution,
+        "sources_spanning_multiple_splits": sources_spanning_multiple_splits,
         "processed_freshness_splits": processed_freshness_splits,
         "processed_defect_splits": processed_defect_splits,
         "defect_instances": {cls: defect_counts.get(cls, 0) for cls in DEFECT_CLASSES},

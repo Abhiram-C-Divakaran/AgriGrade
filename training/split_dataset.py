@@ -149,6 +149,7 @@ def split_staged_datasets(
     val_ratio: float = DEFAULT_VAL_RATIO,
     seed: int = DEFAULT_SEED,
     defect_labels_dir: Path | None = None,
+    group_by_source: bool = False,
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -190,7 +191,9 @@ def split_staged_datasets(
     # Build atomic leakage-prevention clusters:
     # 1) parent_image_id augmentation families
     # 2) near-duplicate pHash pairs from near_duplicates.csv
+    # 3) optional source_dataset grouping (--group-by-source) to keep each source within one split
     uf = _UnionFind()
+    source_anchor: dict[tuple[str, str, str], str] = {}
     for row in rows:
         img_id = row.get("image_id", "").strip()
         if not img_id:
@@ -199,6 +202,16 @@ def split_staged_datasets(
         parent_id = row.get("parent_image_id", "").strip()
         if parent_id:
             uf.union(img_id, parent_id)
+        if group_by_source:
+            row_task = row.get("task", "").strip().lower()
+            src_name = row.get("source_dataset", "").strip()
+            row_cls = row.get("freshness_label", "").strip().lower() if row_task == "freshness" else ""
+            if row_task in {"freshness", "defects"} and src_name:
+                key = (row_task, row_cls, src_name)
+                if key in source_anchor:
+                    uf.union(img_id, source_anchor[key])
+                else:
+                    source_anchor[key] = img_id
 
     for pair in read_csv(resolved_manifest_dir / "near_duplicates.csv"):
         img_a = pair.get("image_a", "").strip()
@@ -430,6 +443,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional directory containing YOLO .txt segmentation labels matched by image_id or original stem.",
     )
+    parser.add_argument(
+        "--group-by-source",
+        action="store_true",
+        help="Keep all images from the same source_dataset within a single split (requires >=3 sources per class).",
+    )
     return parser.parse_args()
 
 
@@ -441,6 +459,7 @@ def main() -> None:
         val_ratio=args.val_ratio,
         seed=args.seed,
         defect_labels_dir=args.defect_labels_dir,
+        group_by_source=args.group_by_source,
         data_dir=DATA_DIR,
         manifest_dir=MANIFEST_DIR,
     )

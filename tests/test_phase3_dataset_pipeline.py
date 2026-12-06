@@ -1067,4 +1067,196 @@ def test_readiness_gate_negative_cases_license_corrupt_augmented_split_annotatio
     assert final_ok["ready_for_training"] is True
 
 
+def test_split_dataset_group_by_source_isolates_sources_across_splits(tmp_path: Path) -> None:
+    """Verify --group-by-source keeps every image from a source_dataset within a single split."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    seed = 1500
+    for src_idx in range(3):
+        src_root = tmp_path / f"source_{src_idx}"
+        for i in range(2):
+            seed += 1
+            _make_distinct_image(src_root / "fresh" / f"img_{src_idx}_{i}.jpg", seed=seed)
+        import_dataset.import_external_dataset(
+            source=src_root,
+            name=f"external_src_{src_idx}",
+            task="freshness",
+            source_url=f"https://example.org/src-{src_idx}",
+            license_name="CC BY 4.0",
+            data_dir=data_dir,
+            manifest_dir=manifest_dir,
+        )
+
+    normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+    res = split_dataset.split_staged_datasets(
+        task="freshness",
+        seed=42,
+        group_by_source=True,
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+    assert res["freshness_splits"] == {"train": 2, "val": 2, "test": 2}
+
+    report = dataset_report.generate_dataset_report(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+    )
+    assert report["sources_spanning_multiple_splits"] == []
+    assert len(report["source_split_distribution"]) == 3
+
+
+def test_dataset_report_calculates_imbalance_and_writes_json_and_csv(tmp_path: Path) -> None:
+    """Verify dataset_report computes imbalance ratio, split stats, defect counts, and writes JSON + CSV."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    rows = [
+        {"image_id": f"f{i}", "task": "freshness", "source_dataset": "s1", "freshness_label": "fresh", "split": "train"}
+        for i in range(6)
+    ] + [
+        {"image_id": f"r{i}", "task": "freshness", "source_dataset": "s1", "freshness_label": "ripe", "split": "val"}
+        for i in range(3)
+    ] + [
+        {"image_id": f"o{i}", "task": "freshness", "source_dataset": "s2", "freshness_label": "overripe", "split": "test"}
+        for i in range(2)
+    ] + [
+        {"image_id": f"d{i}", "task": "freshness", "source_dataset": "s2", "freshness_label": "decayed", "split": "train"}
+        for i in range(2)
+    ]
+    data_utils.append_manifest(rows, manifest_path=manifest_dir / "apple_dataset_manifest.csv")
+
+    report = dataset_report.generate_dataset_report(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        readiness_status=False,
+        readiness_blockers=["sample blocker"],
+    )
+    assert report["total_manifest_images"] == 13
+    assert report["freshness_imbalance_ratio"] == 3.0
+    assert report["sources_spanning_multiple_splits"] == ["s1", "s2"]
+    assert report["ready_for_training"] is False
+    assert report["readiness_blocker_count"] == 1
+    assert (artifacts_dir / "dataset_report.json").is_file()
+    assert (artifacts_dir / "dataset_report.csv").is_file()
+
+
+def test_readiness_gate_detects_missing_class_insufficient_defects_bad_schema_and_corrupt_version(
+    tmp_path: Path,
+) -> None:
+    """Verify readiness gate catches missing split class, insufficient defect class, bad CSV schema, and corrupt version JSON."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    seed = 1700
+    src_fresh = tmp_path / "ext_fresh"
+    for cls in data_utils.FRESHNESS_CLASSES:
+        for i in range(3):
+            seed += 1
+            _make_distinct_image(src_fresh / cls / f"{cls}_{i}.jpg", seed=seed)
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="schema_fresh",
+        task="freshness",
+        source_url="https://example.org/schema-fresh",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    src_def = tmp_path / "ext_def"
+    # Deliberately omit class 8 (pest_damage) on one of the 3 images so pest_damage count = 2 (< min 3)
+    full_lines = "\n".join(
+        ["0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95"]
+        + [f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)]
+    ) + "\n"
+    no_pest_lines = "\n".join(
+        ["0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95"]
+        + [f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 8)]
+    ) + "\n"
+    for i in range(3):
+        seed += 1
+        _make_distinct_image(src_def / "images" / f"d_{i}.jpg", seed=seed)
+        lbl = src_def / "labels" / f"d_{i}.txt"
+        lbl.parent.mkdir(parents=True, exist_ok=True)
+        lbl.write_text(no_pest_lines if i == 2 else full_lines, encoding="utf-8")
+    import_dataset.import_external_dataset(
+        source=src_def / "images",
+        name="schema_def",
+        task="defects",
+        source_url="https://example.org/schema-def",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    rw_dir = tmp_path / "rw"
+    for i in range(2):
+        seed += 1
+        _make_distinct_image(rw_dir / f"p_{i}.jpg", seed=seed)
+    import_custom_images.import_custom_photos(
+        source=rw_dir,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # 1. Insufficient pest_damage instances (2 < 3) must fail gate
+    res_insufficient = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 3 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+        auto_split=True,
+    )
+    assert res_insufficient["ready_for_training"] is False
+    assert any("pest_damage: 2" in b for b in res_insufficient["blockers"])
+
+    # 2. Missing freshness class in val split must fail gate
+    val_overripe = list((data_dir / "processed" / "apple_freshness" / "val" / "overripe").glob("*"))
+    for p in val_overripe:
+        p.unlink()
+    res_missing_cls = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+        auto_split=False,
+    )
+    assert res_missing_cls["ready_for_training"] is False
+    assert any("missing class(es): overripe" in b for b in res_missing_cls["blockers"])
+
+    # 3. Corrupted dataset_version.json and missing manifest CSV header column must fail gate
+    (manifest_dir / "dataset_version.json").write_text("{not-valid-json", encoding="utf-8")
+    (manifest_dir / "apple_dataset_manifest.csv").write_text("image_id,task\nx1,freshness\n", encoding="utf-8")
+    res_bad_meta = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=1,
+        apple_mask_min=1,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=1,
+        auto_split=False,
+    )
+    assert res_bad_meta["ready_for_training"] is False
+    assert any("dataset version metadata" in b.lower() for b in res_bad_meta["blockers"])
+    assert any("missing required column" in b.lower() for b in res_bad_meta["blockers"])
+
+
+
 

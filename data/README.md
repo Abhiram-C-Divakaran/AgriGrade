@@ -110,6 +110,8 @@ python training/split_dataset.py --task all --seed 42
 # Or split one task at a time:
 python training/split_dataset.py --task freshness
 python training/split_dataset.py --task defects --defect-labels-dir path/to/yolo_labels
+# Optional: keep every image from each source_dataset inside a single split (requires >=3 sources per class):
+python training/split_dataset.py --task all --seed 42 --group-by-source
 ```
 
 Leakage guarantees enforced by `training/split_dataset.py`:
@@ -171,6 +173,14 @@ Only proceed to final production training when `prepare_all_data.py` reports:
 ```text
 DATASET READY FOR TRAINING: YES
 ```
+
+### How to Interpret the Readiness Report (`artifacts/dataset_readiness_report.json`)
+
+- **Exit code & console verdict:** `0` with `DATASET READY FOR TRAINING: YES` means every conservative threshold and integrity check passed. Exit code `3` with `DATASET READY FOR TRAINING: NO` lists every unmet requirement under `BLOCKERS:`.
+- **`freshness_counts` & `defect_instances`:** Counts unique, non-augmented, non-rejected original images per freshness class (`>= 1,000` each) and validated YOLO polygon instances (`apple >= 3,000`; `rot >= 1,000`; `bruise >= 700`; `dark_spot >= 700`; `discoloration >= 500`; `mold >= 300`; `cut >= 300`; `crack >= 300`; `pest_damage >= 200`).
+- **`validation_checks` & `manifest_integrity`:** Every counter (`staging_images_invalid`, `real_world_images_invalid`, `processed_freshness_corrupted`, `pending_exact_duplicates`, `pending_near_duplicates`, `cross_split_leakage`, `pending_label_review`, `invalid_defect_labels`, `inconsistent_labels`, `annotation_critical_errors`) must be `0`, and `manifest_integrity` must report zero missing columns, missing provenance rows, or invalid splits.
+- **`artifacts/dataset_report.json`:** Inspect `freshness_imbalance_ratio`, `source_split_distribution`, and `sources_spanning_multiple_splits` to review class balance and source coverage across `train`, `val`, and `test`.
+- **Proceeding to training after `YES`:** Run `python training/train_freshness.py`, `python training/evaluate_freshness.py`, `python training/train_defects.py`, `python training/evaluate_defects.py`, and `python training/validate_real_world.py --csv data/real_world_test/ground_truth.csv` (see [models/README.md](../models/README.md)).
 
 ## 6. Real-World Validation Set (Unseen Phone Photos)
 

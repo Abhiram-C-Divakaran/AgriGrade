@@ -197,6 +197,9 @@ def evaluate_dataset_readiness(
     if missing_dirs:
         blockers.append("Missing dataset directories: " + ", ".join(missing_dirs))
 
+    manifest_file = resolved_manifest_dir / "apple_dataset_manifest.csv"
+    initial_missing_columns = audit_manifest_integrity(manifest_file)["missing_columns"]
+
     discovery = discover_registered_datasets(data_dir=data_dir, manifest_dir=resolved_manifest_dir)
     if discovery["undocumented_sources"]:
         blockers.append(
@@ -310,6 +313,10 @@ def evaluate_dataset_readiness(
             blockers.append(f"Corrupted dataset version metadata JSON: {version_file}")
 
     manifest_audit = audit_manifest_integrity(manifest_file)
+    if initial_missing_columns:
+        manifest_audit["missing_columns"] = sorted(
+            set(initial_missing_columns) | set(manifest_audit["missing_columns"])
+        )
     if manifest_audit["missing_columns"]:
         blockers.append(
             "Master manifest is missing required column(s): " + ", ".join(manifest_audit["missing_columns"])
