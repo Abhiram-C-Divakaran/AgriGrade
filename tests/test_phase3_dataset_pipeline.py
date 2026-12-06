@@ -819,4 +819,252 @@ def test_prepare_all_data_8_step_orchestration_auto_splits_and_writes_full_repor
     assert ds_report["ready_for_training"] is True
     assert ds_report["readiness_blocker_count"] == 0
 
+    # Verify reproducible split manifests were created
+    for split_name in ("train", "val", "test"):
+        split_csv = manifest_dir / f"{split_name}_manifest.csv"
+        assert split_csv.is_file()
+        split_rows = data_utils.read_csv(split_csv)
+        assert len(split_rows) > 0
+        assert all(r["split"] == split_name for r in split_rows)
+
+
+def test_conservative_pr3_readiness_thresholds_unchanged() -> None:
+    """Guardrail ensuring conservative PR #3 dataset readiness thresholds are never weakened."""
+    assert prepare_all_data.DEFAULT_FRESHNESS_MIN_PER_CLASS == 1000
+    assert prepare_all_data.DEFAULT_APPLE_MASK_MIN == 3000
+    assert prepare_all_data.DEFAULT_REAL_WORLD_MIN == 200
+    assert prepare_all_data.DEFAULT_DEFECT_MINIMUMS == {
+        "rot": 1000,
+        "bruise": 700,
+        "dark_spot": 700,
+        "discoloration": 500,
+        "mold": 300,
+        "cut": 300,
+        "crack": 300,
+        "pest_damage": 200,
+    }
+
+
+def test_split_dataset_reproducible_manifests_and_blocks_near_duplicate_rw_overlap(
+    tmp_path: Path,
+) -> None:
+    """Verify train/val/test manifests are byte-identical across runs and near-duplicate RW overlap is blocked."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    src_fresh = tmp_path / "src_fresh"
+    rw_src = tmp_path / "rw_src"
+    rw_base = _make_distinct_image(rw_src / "rw_phone_0.jpg", seed=901)
+
+    # Place a recompressed near-duplicate of the real-world test photo inside freshness staging
+    near_rw = src_fresh / "fresh" / "near_rw_leak.jpg"
+    near_rw.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(rw_base) as opened:
+        opened.save(near_rw, format="JPEG", quality=58)
+
+    seed = 910
+    for cls in data_utils.FRESHNESS_CLASSES:
+        for idx in range(3):
+            seed += 1
+            _make_distinct_image(src_fresh / cls / f"{cls}_{idx}.jpg", seed=seed)
+
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="repro_ds",
+        task="freshness",
+        source_url="https://example.org/repro",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+    import_custom_images.import_custom_photos(
+        source=rw_src,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    normalize_labels.normalize_freshness_labels(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    run1 = split_dataset.split_staged_datasets(
+        task="freshness", seed=42, data_dir=data_dir, manifest_dir=manifest_dir
+    )
+    assert run1["skipped_real_world_overlap"] == 1
+    assert sum(run1["freshness_splits"].values()) == 12
+
+    snap1 = {
+        s: (manifest_dir / f"{s}_manifest.csv").read_text(encoding="utf-8")
+        for s in ("train", "val", "test")
+    }
+
+    # Re-run splitting with identical seed -> manifests must be byte-for-byte reproducible
+    run2 = split_dataset.split_staged_datasets(
+        task="freshness", seed=42, data_dir=data_dir, manifest_dir=manifest_dir
+    )
+    snap2 = {
+        s: (manifest_dir / f"{s}_manifest.csv").read_text(encoding="utf-8")
+        for s in ("train", "val", "test")
+    }
+    assert snap1 == snap2
+    assert run2["freshness_splits"] == run1["freshness_splits"]
+
+    # Confirm near-duplicate of real_world_test never got assigned to train/val/test -> zero leakage
+    post_dedup = deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert post_dedup["cross_split_leakage"] == 0
+
+
+def test_readiness_gate_negative_cases_license_corrupt_augmented_split_annotation_and_exact_dup(
+    tmp_path: Path,
+) -> None:
+    """Verify readiness gate rejects every mandatory failure mode on an otherwise-passing synthetic fixture."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    seed = 1200
+    src_fresh = tmp_path / "ext_fresh"
+    for cls in data_utils.FRESHNESS_CLASSES:
+        for i in range(3):
+            seed += 1
+            _make_distinct_image(src_fresh / cls / f"{cls}_{i}.jpg", seed=seed)
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="neg_fresh",
+        task="freshness",
+        source_url="https://example.org/neg-fresh",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    src_def = tmp_path / "ext_def"
+    valid_poly = "\n".join(
+        [
+            "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
+            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+        ]
+    ) + "\n"
+    for i in range(3):
+        seed += 1
+        _make_distinct_image(src_def / "images" / f"def_{i}.jpg", seed=seed)
+        lbl = src_def / "labels" / f"def_{i}.txt"
+        lbl.parent.mkdir(parents=True, exist_ok=True)
+        lbl.write_text(valid_poly, encoding="utf-8")
+    import_dataset.import_external_dataset(
+        source=src_def / "images",
+        name="neg_defects",
+        task="defects",
+        source_url="https://example.org/neg-defects",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    rw_dir = tmp_path / "rw_phone"
+    for i in range(2):
+        seed += 1
+        _make_distinct_image(rw_dir / f"rw_{i}.jpg", seed=seed)
+    import_custom_images.import_custom_photos(
+        source=rw_dir,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    def _run_gate() -> dict:
+        return prepare_all_data.evaluate_dataset_readiness(
+            data_dir=data_dir,
+            manifest_dir=manifest_dir,
+            artifacts_dir=artifacts_dir,
+            freshness_min_per_class=3,
+            apple_mask_min=3,
+            defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+            real_world_min=2,
+            auto_split=True,
+        )
+
+    # Baseline must pass
+    baseline = _run_gate()
+    assert baseline["ready_for_training"] is True, f"Baseline failed: {baseline['blockers']}"
+
+    manifest_path = manifest_dir / "apple_dataset_manifest.csv"
+    clean_manifest_text = manifest_path.read_text(encoding="utf-8")
+
+    # 1. Corrupt file in staging must fail AND remain recorded in image_rejections.csv (not clobbered by RW check)
+    corrupt_staging = data_dir / "staging" / "freshness" / "neg_fresh" / "corrupt_injected.jpg"
+    corrupt_staging.write_bytes(b"not-a-jpeg")
+    res_corrupt = _run_gate()
+    assert res_corrupt["ready_for_training"] is False
+    assert res_corrupt["validation_checks"]["staging_images_invalid"] == 1
+    rej_rows = data_utils.read_csv(manifest_dir / "image_rejections.csv")
+    assert any("corrupt_injected.jpg" in r["path"] for r in rej_rows)
+    corrupt_staging.unlink()
+
+    # 2. Missing license metadata on a manifest row must fail gate
+    rows = data_utils.read_manifest(manifest_path)
+    rows[0]["license"] = ""
+    data_utils.write_manifest(rows, manifest_path=manifest_path)
+    res_no_lic = _run_gate()
+    assert res_no_lic["ready_for_training"] is False
+    assert any("license" in b.lower() for b in res_no_lic["blockers"])
+    manifest_path.write_text(clean_manifest_text, encoding="utf-8")
+
+    # 3. Marking an image is_augmented=true must prevent it from counting toward unique originals
+    rows = data_utils.read_manifest(manifest_path)
+    for r in rows:
+        if r["task"] == "freshness" and r["freshness_label"] == "fresh":
+            r["is_augmented"] = "true"
+            break
+    data_utils.write_manifest(rows, manifest_path=manifest_path)
+    res_aug = _run_gate()
+    assert res_aug["ready_for_training"] is False
+    assert res_aug["freshness_counts"]["fresh"] == 2
+    manifest_path.write_text(clean_manifest_text, encoding="utf-8")
+
+    # 4. Invalid split value in manifest must fail gate
+    rows = data_utils.read_manifest(manifest_path)
+    rows[0]["split"] = "invalid_split_name"
+    data_utils.write_manifest(rows, manifest_path=manifest_path)
+    res_bad_split = _run_gate()
+    assert res_bad_split["ready_for_training"] is False
+    assert any("invalid split" in b.lower() for b in res_bad_split["blockers"])
+    manifest_path.write_text(clean_manifest_text, encoding="utf-8")
+
+    # 5. Missing class-0 apple polygon in processed defect label must fail gate
+    any_lbl = next((data_dir / "processed" / "apple_defects" / "labels" / "train").glob("*.txt"))
+    orig_lbl_text = any_lbl.read_text(encoding="utf-8")
+    any_lbl.write_text("1 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4\n", encoding="utf-8")
+    res_bad_ann = _run_gate()
+    assert res_bad_ann["ready_for_training"] is False
+    assert res_bad_ann["validation_checks"]["annotation_critical_errors"] >= 1
+    any_lbl.write_text(orig_lbl_text, encoding="utf-8")
+
+    # 6. Unresolved exact duplicate in manifest must fail gate and preserve review_status once resolved
+    rows = data_utils.read_manifest(manifest_path)
+    dup_clone = dict(rows[0])
+    dup_clone["image_id"] = "exact-dup-clone-001"
+    dup_clone["split"] = rows[0]["split"]
+    rows.append(dup_clone)
+    data_utils.write_manifest(rows, manifest_path=manifest_path)
+    res_exact_dup = _run_gate()
+    assert res_exact_dup["ready_for_training"] is False
+    assert res_exact_dup["validation_checks"]["pending_exact_duplicates"] == 1
+    # Mark exact duplicate resolved -> deduplicate preserves resolved status
+    dup_csv = manifest_dir / "duplicates.csv"
+    dup_entries = data_utils.read_csv(dup_csv)
+    assert len(dup_entries) == 1
+    dup_entries[0]["review_status"] = "resolved"
+    data_utils.write_csv(dup_csv, dup_entries, deduplicate.EXACT_FIELDS)
+    recheck = deduplicate.run_deduplication(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert recheck["pending_exact_duplicates"] == 0
+    manifest_path.write_text(clean_manifest_text, encoding="utf-8")
+
+    # Confirm clean state passes again
+    final_ok = _run_gate()
+    assert final_ok["ready_for_training"] is True
+
+
 

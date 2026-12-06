@@ -82,6 +82,7 @@ jobs:
         run: |
           python -m pytest tests/test_scoring.py -v
           python -m pytest tests/test_training_validation.py -v
+          python -m pytest tests/test_phase3_dataset_pipeline.py -v
           python -m pytest tests/test_ml_api.py -v
 
       - name: Run Express + FastAPI integration tests (requires built dist/server.cjs)

@@ -101,6 +101,7 @@ def generate_dataset_report(
     invalid_images_checked = sum(1 for r in validation_rows if r.get("valid", "").lower() == "false")
 
     duplicates = read_csv(resolved_manifest_dir / "duplicates.csv")
+    pending_exact = sum(1 for row in duplicates if row.get("review_status") != "resolved")
     near_duplicates = read_csv(resolved_manifest_dir / "near_duplicates.csv")
     pending_near = sum(1 for row in near_duplicates if row.get("review_status") != "resolved")
     leakage = read_csv(resolved_manifest_dir / "cross_split_leakage.csv")
@@ -139,6 +140,7 @@ def generate_dataset_report(
         "invalid_defect_label_count": int(label_report.get("invalid_defect_label_count", 0)),
         "inconsistent_label_count": int(label_report.get("inconsistent_label_count", 0)),
         "exact_duplicate_records": len(duplicates),
+        "pending_exact_duplicate_records": pending_exact,
         "near_duplicate_pairs": len(near_duplicates),
         "pending_near_duplicate_pairs": pending_near,
         "cross_split_leakage_records": len(leakage),

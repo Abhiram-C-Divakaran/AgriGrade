@@ -50,9 +50,10 @@ Tracks the current dataset release tag (`apple-dataset-v0.1`), split random seed
 | `data/manifests/rejections_<name>.csv` | `import_dataset.py` / `import_custom_images.py` | Invalid format, corrupted, empty, or undersized (`<128px`) images rejected at import |
 | `data/manifests/image_validation_report.csv` | `validate_images.py` | Full per-file validation ledger |
 | `data/manifests/image_rejections.csv` | `validate_images.py` | Filtered list of rejected images only |
-| `data/manifests/duplicates.csv` | `deduplicate.py` | Exact SHA-256 duplicate records with canonical ID and `cross_split` flag |
+| `data/manifests/duplicates.csv` | `deduplicate.py` | Exact SHA-256 duplicate records with canonical ID, `cross_split` flag, and `review_status` (`pending` -> `resolved`) |
 | `data/manifests/near_duplicates.csv` | `deduplicate.py` | Conservative 64-bit pHash pairs (`Hamming <= 6`) queued for human review (`review_status=pending` -> `resolved`) |
 | `data/manifests/cross_split_leakage.csv` | `deduplicate.py` | Any exact or near-duplicate overlap across `train`/`val`/`test`/`real_world_test` |
+| `data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv` | `split_dataset.py` | Reproducible, deterministically sorted per-split CSV manifests (identical schema to `apple_dataset_manifest.csv`) |
 | `data/manifests/label_review.csv` | `normalize_labels.py` | Ambiguous/blank/conflicting freshness labels awaiting human decision (`suggested_label`, `review_status=resolved`) |
 | `artifacts/label_validation_report.json` | `normalize_labels.py` | Machine-readable freshness normalization, invalid defect category, and conflicting duplicate label summary |
 | `artifacts/annotation_validation_report.csv` | `validate_annotations.py` | Per-image YOLO polygon validation log (missing/orphan labels, class IDs, `[0,1]` bounds, class-0 `apple` polygon) |

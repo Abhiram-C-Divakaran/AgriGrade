@@ -41,3 +41,6 @@ data/manifests/near_duplicates.csv
 data/manifests/cross_split_leakage.csv
 data/manifests/label_review.csv
 data/manifests/rejections_*.csv
+data/manifests/train_manifest.csv
+data/manifests/val_manifest.csv
+data/manifests/test_manifest.csv

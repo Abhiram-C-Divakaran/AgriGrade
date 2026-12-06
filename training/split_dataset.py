@@ -19,11 +19,15 @@ from training.data_utils import (
     DEFECT_CLASSES,
     FRESHNESS_CLASSES,
     MANIFEST_DIR,
+    MASTER_FIELDS,
     ROOT,
     ensure_dirs,
+    iter_images,
     load_source_registry,
     read_csv,
     read_manifest,
+    sha256_file,
+    write_csv,
     write_json,
     write_manifest,
 )
@@ -169,13 +173,19 @@ def split_staged_datasets(
             "skipped_unreviewed_or_invalid": 0,
         }
 
-    # Protect held-out real-world test hashes so zero overlap can ever enter train/val/test.
+    # Protect held-out real-world test hashes (both manifest rows and physical files on disk)
+    # so zero exact or near-duplicate overlap can ever enter train/val/test.
     real_world_hashes = {
         row.get("sha256", "").strip()
         for row in rows
         if row.get("sha256", "").strip()
         and (row.get("task") == "real_world_test" or row.get("split") == "real_world_test")
     }
+    for rw_file in iter_images(data_dir / "real_world_test"):
+        try:
+            real_world_hashes.add(sha256_file(rw_file))
+        except OSError:
+            continue
 
     # Build atomic leakage-prevention clusters:
     # 1) parent_image_id augmentation families
@@ -195,6 +205,13 @@ def split_staged_datasets(
         img_b = pair.get("image_b", "").strip()
         if img_a and img_b:
             uf.union(img_a, img_b)
+
+    real_world_cluster_roots = {
+        uf.find(row.get("image_id", "").strip())
+        for row in rows
+        if row.get("image_id", "").strip()
+        and (row.get("task") == "real_world_test" or row.get("split") == "real_world_test")
+    }
 
     skipped_exact = 0
     skipped_rw = 0
@@ -223,7 +240,8 @@ def split_staged_datasets(
                 skipped_invalid += 1
                 continue
             sha = row.get("sha256", "").strip()
-            if sha and sha in real_world_hashes:
+            cluster_key = uf.find(row.get("image_id", "").strip())
+            if (sha and sha in real_world_hashes) or cluster_key in real_world_cluster_roots:
                 skipped_rw += 1
                 continue
             if sha and sha in seen_sha:
@@ -235,7 +253,6 @@ def split_staged_datasets(
                 continue
             if sha:
                 seen_sha.add(sha)
-            cluster_key = uf.find(row.get("image_id", "").strip())
             clusters_by_root[cluster_key].append((row, img_path))
 
         if clusters_by_root:
@@ -288,7 +305,8 @@ def split_staged_datasets(
                 skipped_invalid += 1
                 continue
             sha = row.get("sha256", "").strip()
-            if sha and sha in real_world_hashes:
+            cluster_key = uf.find(row.get("image_id", "").strip())
+            if (sha and sha in real_world_hashes) or cluster_key in real_world_cluster_roots:
                 skipped_rw += 1
                 continue
             if sha and sha in seen_sha_def:
@@ -311,7 +329,6 @@ def split_staged_datasets(
             present_defects = [cls for cls in DEFECT_CLASSES[1:] if lbl_counts.get(cls, 0) > 0]
             row["defect_labels"] = ";".join(present_defects)
             row["annotation_status"] = "annotated"
-            cluster_key = uf.find(row.get("image_id", "").strip())
             defect_clusters_by_root[cluster_key].append((row, img_path, lbl_path))
 
         if defect_clusters_by_root:
@@ -348,8 +365,19 @@ def split_staged_datasets(
                         row["split"] = split_name
                         defect_summary[split_name] += 1
 
-    # Persist updated split assignments back to master manifest and refresh dataset_version.json
+    # Persist updated split assignments back to master manifest, emit deterministic per-split
+    # manifests (train/val/test), and refresh dataset_version.json.
     write_manifest(rows, manifest_path=manifest_path)
+
+    split_manifest_paths: dict[str, str] = {}
+    for split_name in ("train", "val", "test"):
+        split_rows = sorted(
+            [row for row in rows if row.get("split", "").strip().lower() == split_name],
+            key=lambda item: item.get("image_id", ""),
+        )
+        split_manifest = resolved_manifest_dir / f"{split_name}_manifest.csv"
+        write_csv(split_manifest, split_rows, MASTER_FIELDS)
+        split_manifest_paths[split_name] = str(split_manifest)
 
     version_path = resolved_manifest_dir / "dataset_version.json"
     existing_version: dict[str, Any] = {}
@@ -383,6 +411,7 @@ def split_staged_datasets(
         "skipped_exact_duplicates": skipped_exact,
         "skipped_real_world_overlap": skipped_rw,
         "skipped_unreviewed_or_invalid": skipped_invalid,
+        "split_manifests": split_manifest_paths,
         "version_path": str(version_path),
     }
 

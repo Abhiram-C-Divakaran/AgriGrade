@@ -33,6 +33,7 @@ def validate_image_directory(
     move_rejected: bool = False,
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
+    write_reports: bool = True,
 ) -> dict[str, Any]:
     resolved_manifest_dir = manifest_dir or (data_dir / "manifests")
     rows: list[dict[str, str]] = []
@@ -69,13 +70,61 @@ def validate_image_directory(
     report = resolved_manifest_dir / "image_validation_report.csv"
     rejection_report = resolved_manifest_dir / "image_rejections.csv"
     fieldnames = ["path", "valid", "reason", "width", "height", "file_size"]
-    write_csv(report, rows, fieldnames)
-    write_csv(rejection_report, rejected_rows, fieldnames)
+    if write_reports:
+        write_csv(report, rows, fieldnames)
+        write_csv(rejection_report, rejected_rows, fieldnames)
 
     return {
         "source": str(source),
         "valid": valid,
         "invalid": invalid,
+        "rows": rows,
+        "rejected_rows": rejected_rows,
+        "report": str(report),
+        "rejection_report": str(rejection_report),
+    }
+
+
+def validate_image_directories(
+    sources: list[Path],
+    minimum_size: int = 128,
+    move_rejected: bool = False,
+    data_dir: Path = DATA_DIR,
+    manifest_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate multiple directories and write one combined validation & rejection report."""
+    resolved_manifest_dir = manifest_dir or (data_dir / "manifests")
+    all_rows: list[dict[str, str]] = []
+    all_rejected: list[dict[str, str]] = []
+    per_source: dict[str, dict[str, int]] = {}
+    total_valid = 0
+    total_invalid = 0
+
+    for src in sources:
+        res = validate_image_directory(
+            source=src,
+            minimum_size=minimum_size,
+            move_rejected=move_rejected,
+            data_dir=data_dir,
+            manifest_dir=resolved_manifest_dir,
+            write_reports=False,
+        )
+        per_source[str(src)] = {"valid": res["valid"], "invalid": res["invalid"]}
+        total_valid += res["valid"]
+        total_invalid += res["invalid"]
+        all_rows.extend(res["rows"])
+        all_rejected.extend(res["rejected_rows"])
+
+    report = resolved_manifest_dir / "image_validation_report.csv"
+    rejection_report = resolved_manifest_dir / "image_rejections.csv"
+    fieldnames = ["path", "valid", "reason", "width", "height", "file_size"]
+    write_csv(report, all_rows, fieldnames)
+    write_csv(rejection_report, all_rejected, fieldnames)
+
+    return {
+        "valid": total_valid,
+        "invalid": total_invalid,
+        "per_source": per_source,
         "report": str(report),
         "rejection_report": str(rejection_report),
     }

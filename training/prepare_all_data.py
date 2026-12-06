@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import csv
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -17,6 +19,7 @@ from training.data_utils import (
     DEFECT_CLASSES,
     FRESHNESS_CLASSES,
     MANIFEST_DIR,
+    MASTER_FIELDS,
     ensure_dirs,
     iter_images,
     read_csv,
@@ -28,7 +31,10 @@ from training.deduplicate import run_deduplication
 from training.normalize_labels import normalize_freshness_labels
 from training.split_dataset import DEFAULT_SEED, split_staged_datasets
 from training.validate_annotations import DEFAULT_YAML_CONFIG, validate_yolo_annotations
-from training.validate_images import validate_image_directory
+from training.validate_freshness_dataset import validate_processed_freshness_dataset
+from training.validate_images import validate_image_directories
+
+VALID_MANIFEST_SPLITS = {"", "train", "val", "test", "real_world_test"}
 
 DEFAULT_FRESHNESS_MIN_PER_CLASS = 1000
 DEFAULT_APPLE_MASK_MIN = 3000
@@ -93,6 +99,71 @@ def discover_registered_datasets(
     }
 
 
+def audit_manifest_integrity(manifest_path: Path) -> dict[str, Any]:
+    """Validate master manifest CSV schema, unique image_ids, provenance fields, and split values."""
+    missing_columns: list[str] = []
+    if manifest_path.is_file():
+        with manifest_path.open("r", newline="", encoding="utf-8") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, [])
+        if header:
+            missing_columns = [col for col in MASTER_FIELDS if col not in header]
+
+    rows = read_manifest(manifest_path)
+    seen_ids: set[str] = set()
+    duplicate_ids: list[str] = []
+    missing_image_id_rows = 0
+    missing_provenance_rows = 0
+    invalid_split_rows: list[str] = []
+
+    for row in rows:
+        img_id = row.get("image_id", "").strip()
+        if not img_id:
+            missing_image_id_rows += 1
+        elif img_id in seen_ids:
+            duplicate_ids.append(img_id)
+        else:
+            seen_ids.add(img_id)
+
+        if (
+            not row.get("source_dataset", "").strip()
+            or not row.get("source_url", "").strip()
+            or not row.get("license", "").strip()
+        ):
+            missing_provenance_rows += 1
+
+        split_val = row.get("split", "").strip().lower()
+        if split_val not in VALID_MANIFEST_SPLITS:
+            invalid_split_rows.append(f"{img_id or 'unknown'}={split_val}")
+
+    return {
+        "missing_columns": missing_columns,
+        "missing_image_id_rows": missing_image_id_rows,
+        "duplicate_image_ids": sorted(set(duplicate_ids)),
+        "missing_provenance_rows": missing_provenance_rows,
+        "invalid_split_rows": invalid_split_rows,
+    }
+
+
+def _count_unique_freshness_originals(manifest: list[dict[str, str]]) -> Counter:
+    """Count unique, non-augmented, non-rejected original images per canonical freshness class."""
+    seen_keys_per_class: dict[str, set[str]] = {cls: set() for cls in FRESHNESS_CLASSES}
+    for row in manifest:
+        if row.get("task", "").strip().lower() != "freshness":
+            continue
+        if row.get("rejection_reason", "").strip():
+            continue
+        if row.get("is_augmented", "").strip().lower() == "true":
+            continue
+        label = row.get("freshness_label", "").strip().lower()
+        if label not in seen_keys_per_class:
+            continue
+        dedup_key = row.get("sha256", "").strip() or row.get("image_id", "").strip()
+        if dedup_key:
+            seen_keys_per_class[label].add(dedup_key)
+    return Counter({cls: len(keys) for cls, keys in seen_keys_per_class.items()})
+
+
 def evaluate_dataset_readiness(
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
@@ -143,26 +214,25 @@ def evaluate_dataset_readiness(
             + ", ".join(discovery["unregistered_staging_folders"])
         )
 
-    # Step 2: Validate image files across staging and real_world_test
-    staging_validation = validate_image_directory(
-        source=data_dir / "staging",
+    # Step 2: Validate image files across staging and real_world_test (combined reports, zero clobbering)
+    staging_dir = data_dir / "staging"
+    real_world_dir = data_dir / "real_world_test"
+    combined_validation = validate_image_directories(
+        sources=[staging_dir, real_world_dir],
         data_dir=data_dir,
         manifest_dir=resolved_manifest_dir,
     )
+    staging_validation = combined_validation["per_source"][str(staging_dir)]
+    real_world_validation = combined_validation["per_source"][str(real_world_dir)]
     if staging_validation["invalid"] > 0:
         blockers.append(
             f"Image validation found {staging_validation['invalid']} invalid or corrupted image(s) in staging "
-            f"(see {staging_validation['rejection_report']})."
+            f"(see {combined_validation['rejection_report']})."
         )
-
-    real_world_validation = validate_image_directory(
-        source=data_dir / "real_world_test",
-        data_dir=data_dir,
-        manifest_dir=resolved_manifest_dir,
-    )
     if real_world_validation["invalid"] > 0:
         blockers.append(
-            f"Real-world test folder contains {real_world_validation['invalid']} invalid or corrupted image(s)."
+            f"Real-world test folder contains {real_world_validation['invalid']} invalid or corrupted image(s) "
+            f"(see {combined_validation['rejection_report']})."
         )
 
     # Step 3: Detect exact & near duplicates before splitting
@@ -192,12 +262,27 @@ def evaluate_dataset_readiness(
             f"Detected {label_summary['inconsistent_label_count']} exact-duplicate image group(s) with conflicting freshness labels."
         )
 
-    # Step 5: Generate reproducible leakage-free train/val/test splits when manifest has splittable rows
+    # Step 5: Generate reproducible leakage-free train/val/test splits when manifest has eligible unsplit rows
     split_summary: dict[str, Any] | None = None
     manifest_file = resolved_manifest_dir / "apple_dataset_manifest.csv"
     manifest_pre_split = read_manifest(manifest_file)
+    already_split_shas = {
+        row.get("sha256", "").strip()
+        for row in manifest_pre_split
+        if row.get("sha256", "").strip() and row.get("split", "").strip()
+    }
     has_unsplit_staged = any(
-        row.get("task") in {"freshness", "defects"} and not row.get("split", "").strip()
+        row.get("task") in {"freshness", "defects"}
+        and not row.get("split", "").strip()
+        and not row.get("rejection_reason", "").strip()
+        and (
+            row.get("task") == "defects"
+            or (
+                row.get("freshness_label", "").strip().lower() in FRESHNESS_CLASSES
+                and row.get("annotation_status", "").strip().lower() not in {"needs_review", "unlabeled"}
+            )
+        )
+        and (not row.get("sha256", "").strip() or row.get("sha256", "").strip() not in already_split_shas)
         for row in manifest_pre_split
     )
     if auto_split and has_unsplit_staged:
@@ -216,7 +301,42 @@ def evaluate_dataset_readiness(
     version_file = resolved_manifest_dir / "dataset_version.json"
     if not version_file.is_file():
         blockers.append(f"Missing dataset version metadata file: {version_file}")
+    else:
+        try:
+            parsed_version = json.loads(version_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_version, dict):
+                blockers.append(f"Invalid dataset version metadata JSON object: {version_file}")
+        except (OSError, json.JSONDecodeError):
+            blockers.append(f"Corrupted dataset version metadata JSON: {version_file}")
 
+    manifest_audit = audit_manifest_integrity(manifest_file)
+    if manifest_audit["missing_columns"]:
+        blockers.append(
+            "Master manifest is missing required column(s): " + ", ".join(manifest_audit["missing_columns"])
+        )
+    if manifest_audit["missing_image_id_rows"] > 0:
+        blockers.append(
+            f"Master manifest contains {manifest_audit['missing_image_id_rows']} row(s) with blank image_id."
+        )
+    if manifest_audit["duplicate_image_ids"]:
+        blockers.append(
+            f"Master manifest contains {len(manifest_audit['duplicate_image_ids'])} duplicate image_id(s)."
+        )
+    if manifest_audit["missing_provenance_rows"] > 0:
+        blockers.append(
+            f"Master manifest contains {manifest_audit['missing_provenance_rows']} row(s) missing source_dataset, source_url, or license metadata."
+        )
+    if manifest_audit["invalid_split_rows"]:
+        blockers.append(
+            "Master manifest contains invalid split assignment(s): "
+            + ", ".join(manifest_audit["invalid_split_rows"][:5])
+        )
+
+    if dedup_summary["pending_exact_duplicates"] > 0:
+        blockers.append(
+            f"{dedup_summary['pending_exact_duplicates']} exact-duplicate record(s) still require review "
+            "(review data/manifests/duplicates.csv and mark resolved or remove duplicates)."
+        )
     if dedup_summary["pending_near_duplicates"] > 0:
         blockers.append(
             f"{dedup_summary['pending_near_duplicates']} near-duplicate pairs still require manual review "
@@ -248,13 +368,11 @@ def evaluate_dataset_readiness(
             "(run training/import_dataset.py and training/import_custom_images.py)."
         )
 
-    freshness = Counter(
-        row.get("freshness_label", "") for row in manifest if row.get("task") == "freshness"
-    )
+    freshness = _count_unique_freshness_originals(manifest)
     for cls in FRESHNESS_CLASSES:
         if freshness.get(cls, 0) < freshness_min_per_class:
             blockers.append(
-                f"Freshness class {cls} has {freshness.get(cls, 0)} images; "
+                f"Freshness class {cls} has {freshness.get(cls, 0)} unique original images; "
                 f"target is at least {freshness_min_per_class} originals."
             )
 
@@ -295,6 +413,19 @@ def evaluate_dataset_readiness(
                     + ", ".join(missing_split_classes)
                 )
 
+    processed_freshness_root = data_dir / "processed" / "apple_freshness"
+    processed_freshness_corrupted = 0
+    if processed_freshness_root.is_dir():
+        pf_audit = validate_processed_freshness_dataset(processed_freshness_root)
+        processed_freshness_corrupted = len(pf_audit["corrupted_files"])
+        if processed_freshness_corrupted > 0:
+            blockers.append(
+                f"Processed freshness dataset contains {processed_freshness_corrupted} corrupted or unreadable image(s)."
+            )
+        for err in pf_audit["errors"]:
+            if err.startswith("Unexpected class folder"):
+                blockers.append(f"Processed freshness dataset error: {err}")
+
     defect_splits = pre_report["processed_defect_splits"]
     for split_name in ("train", "val", "test"):
         if defect_splits.get(split_name, 0) == 0:
@@ -331,12 +462,15 @@ def evaluate_dataset_readiness(
         "processed_defect_splits": defect_splits,
         "real_world_test_images": real_world_count,
         "split_executed": split_summary is not None,
+        "manifest_integrity": manifest_audit,
         "validation_checks": {
             "staging_images_valid": staging_validation["valid"],
             "staging_images_invalid": staging_validation["invalid"],
             "real_world_images_valid": real_world_validation["valid"],
             "real_world_images_invalid": real_world_validation["invalid"],
+            "processed_freshness_corrupted": processed_freshness_corrupted,
             "exact_duplicates": dedup_summary["exact_duplicates"],
+            "pending_exact_duplicates": dedup_summary["pending_exact_duplicates"],
             "pending_near_duplicates": dedup_summary["pending_near_duplicates"],
             "cross_split_leakage": dedup_summary["cross_split_leakage"],
             "pending_label_review": label_summary["needs_review_count"],

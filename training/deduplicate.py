@@ -20,7 +20,7 @@ from training.data_utils import (
     write_csv,
 )
 
-EXACT_FIELDS = ["duplicate_image_id", "canonical_image_id", "sha256", "cross_split"]
+EXACT_FIELDS = ["duplicate_image_id", "canonical_image_id", "sha256", "cross_split", "review_status"]
 NEAR_FIELDS = [
     "image_a",
     "image_b",
@@ -89,7 +89,15 @@ def run_deduplication(
     manifest_path = resolved_manifest_dir / "apple_dataset_manifest.csv"
     rows = read_manifest(manifest_path)
 
-    # Preserve previously reviewed near-duplicate decisions across re-runs.
+    # Preserve previously reviewed exact and near-duplicate decisions across re-runs.
+    existing_exact_path = resolved_manifest_dir / "duplicates.csv"
+    existing_exact_statuses: dict[tuple[str, str], str] = {}
+    for prev in read_csv(existing_exact_path):
+        pair = tuple(sorted((prev.get("duplicate_image_id", ""), prev.get("canonical_image_id", ""))))
+        status = prev.get("review_status", "").strip().lower()
+        if pair[0] and pair[1] and status:
+            existing_exact_statuses[pair] = status
+
     existing_near_path = resolved_manifest_dir / "near_duplicates.csv"
     existing_statuses: dict[tuple[str, str], str] = {}
     for prev in read_csv(existing_near_path):
@@ -117,12 +125,15 @@ def run_deduplication(
             dup_id = duplicate.get("image_id", "")
             dup_split = duplicate.get("split", "").strip().lower()
             is_cross_split = bool(canonical_split and dup_split and canonical_split != dup_split)
+            exact_pair_key = tuple(sorted((dup_id, canonical_id)))
+            exact_status = existing_exact_statuses.get(exact_pair_key, "pending")
             exact.append(
                 {
                     "duplicate_image_id": dup_id,
                     "canonical_image_id": canonical_id,
                     "sha256": sha,
                     "cross_split": str(is_cross_split).lower(),
+                    "review_status": exact_status,
                 }
             )
             if is_cross_split:
@@ -214,9 +225,11 @@ def run_deduplication(
     write_csv(existing_near_path, near, NEAR_FIELDS)
     write_csv(leakage_path, leakage, LEAKAGE_FIELDS)
 
+    pending_exact = sum(1 for item in exact if item.get("review_status") != "resolved")
     pending_near = sum(1 for item in near if item.get("review_status") != "resolved")
     return {
         "exact_duplicates": len(exact),
+        "pending_exact_duplicates": pending_exact,
         "near_duplicates": len(near),
         "pending_near_duplicates": pending_near,
         "cross_split_leakage": len(leakage),
@@ -237,7 +250,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     summary = run_deduplication(data_dir=DATA_DIR, manifest_dir=MANIFEST_DIR, phash_threshold=args.threshold)
-    print(f"Exact duplicate records: {summary['exact_duplicates']}")
+    print(
+        f"Exact duplicate records: {summary['exact_duplicates']} "
+        f"(pending review: {summary['pending_exact_duplicates']})"
+    )
     print(f"Near-duplicate pairs detected: {summary['near_duplicates']} (pending review: {summary['pending_near_duplicates']})")
     print(f"Cross-split leakage records: {summary['cross_split_leakage']}")
     print("No near duplicates were deleted automatically.")

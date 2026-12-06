@@ -96,6 +96,7 @@ python training/normalize_labels.py
 
 ### Manual Review Workflows (Zero Auto-Guessing)
 - **Ambiguous freshness labels (`data/manifests/label_review.csv`):** Review each pending row, enter one of `fresh`, `ripe`, `overripe`, `decayed` in `suggested_label`, set `review_status` to `resolved`, and re-run `python training/normalize_labels.py`. See [docs/DATASET_LABEL_GUIDE.md](../docs/DATASET_LABEL_GUIDE.md).
+- **Exact duplicate records (`data/manifests/duplicates.csv`):** Inspect duplicate SHA-256 pairs across imported datasets, remove redundant rows or confirm canonical retention by setting `review_status` to `resolved`, and re-run `python training/deduplicate.py`.
 - **Near-duplicate pairs (`data/manifests/near_duplicates.csv`):** Near-duplicates are never deleted automatically. Inspect flagged pairs, ensure near-identical photos stay in the same split (or remove duplicates), mark `review_status` as `resolved`, and re-run `python training/deduplicate.py`.
 
 ---
@@ -113,8 +114,8 @@ python training/split_dataset.py --task defects --defect-labels-dir path/to/yolo
 
 Leakage guarantees enforced by `training/split_dataset.py`:
 - Uses Union-Find clustering to keep `parent_image_id` augmentation families and near-duplicate pHash clusters in the **same split**.
-- Excludes exact SHA-256 duplicates, rejected rows, `needs_review` / unlabeled rows, and any image overlapping `data/real_world_test/`.
-- Writes `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/` and `data/processed/apple_defects/{images,labels}/{train,val,test}/`, updates the `split` column in `apple_dataset_manifest.csv`, and refreshes `dataset_version.json`.
+- Writes `data/processed/apple_freshness/{train,val,test}/{fresh,ripe,overripe,decayed}/` and `data/processed/apple_defects/{images,labels}/{train,val,test}/`, updates the `split` column in `apple_dataset_manifest.csv`, emits deterministic per-split manifests (`data/manifests/train_manifest.csv`, `val_manifest.csv`, `test_manifest.csv`), and refreshes `dataset_version.json`.
+- Excludes exact SHA-256 duplicates, rejected rows, `needs_review` / unlabeled rows, and any image matching `data/real_world_test/` by exact hash or near-duplicate pHash cluster.
 
 See [docs/DATASET_MANIFEST_GUIDE.md](../docs/DATASET_MANIFEST_GUIDE.md) for the complete column-by-column manifest and QA report schema.
 
@@ -184,3 +185,19 @@ python training/validate_real_world.py --csv data/real_world_test/ground_truth.c
 - Split original image groups **before** any augmentation; never place an original in `train` and a rotated/cropped/re-encoded copy in `val`, `test`, or `real_world_test`.
 - Never auto-label uncertain images without human review.
 - Keep dataset source URLs and licenses recorded in `data/manifests/dataset_sources.csv` and generated manifests.
+
+---
+
+## Common Troubleshooting
+
+| Symptom / Blocker | Cause | Resolution |
+| --- | --- | --- |
+| `ValueError: A documented source URL and license are required` | `import_dataset.py` was called with blank `--source-url` or `--license`. | Re-run with the verified repository URL and SPDX license (e.g. `--license "CC BY 4.0"`). |
+| `Image validation found N invalid or corrupted image(s)` | Unsupported formats (`.bmp`, `.gif`, `.heic`), empty/truncated files, or images smaller than `128x128` exist in `data/staging/` or `data/real_world_test/`. | Inspect `data/manifests/image_rejections.csv` and move invalid files out using `python training/validate_images.py --source data/staging --move-rejected`. |
+| `N freshness labels still need manual review` | Source folder names were blank, ambiguous (`good`, `bad`, `mixed`, `unripe`), or conflicted across exact duplicates. | Open `data/manifests/label_review.csv`, set `suggested_label` (`fresh`, `ripe`, `overripe`, or `decayed`), change `review_status` to `resolved`, and re-run `python training/normalize_labels.py`. |
+| `N exact-duplicate / near-duplicate pairs still require review` | `duplicates.csv` or `near_duplicates.csv` contains rows with `review_status=pending`. | Inspect the flagged pairs, remove duplicates or ensure related shots stay in one split, set `review_status=resolved`, and re-run `python training/deduplicate.py`. |
+| `Detected N cross-split or real-world-test leakage record(s)` | The same or near-identical image appears in more than one of `train`, `val`, `test`, or `real_world_test`. | Check `data/manifests/cross_split_leakage.csv`, remove the overlapping file(s) from training/validation, and re-run `python training/split_dataset.py --task all --seed 42`. |
+| `missing apple foreground polygon (class 0)` | A YOLO `.txt` label in `data/processed/apple_defects/labels/` omits class `0` (`apple`), which is required as the defect-area denominator. | Add the foreground `apple` polygon in Labelme/CVAT, re-export, and re-run `python training/validate_annotations.py`. |
+| `coordinate X outside 0..1` or `polygon requires at least 3 x/y points` | Raw pixel coordinates or bounding boxes (`4` numbers) were exported instead of normalized YOLO segmentation polygons. | Re-export using YOLO segmentation polygon format (normalized `[0.0, 1.0]`, at least 3 `(x, y)` pairs per object) or convert Labelme JSONs via `training/convert_labelme_to_yolo_seg.py`. |
+| `Freshness class X has N unique original images; target is at least 1000 originals` | Augmented copies (`is_augmented=true`) or duplicate hashes do not count toward the conservative 1,000-original threshold. | Collect additional distinct real apple photos for the under-represented class rather than duplicating or augmenting existing images. |
+| `ModuleNotFoundError: No module named 'training'` | Scripts or `pytest` were executed outside the repository root directory. | Run commands from the repository root (`cd AgriGrade-main`) using `python training/<script>.py` or `python -m pytest tests/ -v`. |

@@ -76,3 +76,11 @@ python training/validate_annotations.py --dataset data/processed/apple_defects
 # Render color-coded polygon previews to artifacts/annotation_previews/ for manual visual QA
 python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
 ```
+
+## Common annotation QA errors & fixes
+
+- **`missing apple foreground polygon (class 0)`:** Every image must include at least one `0: apple` polygon so affected-area percentages have a valid denominator.
+- **`polygon requires at least 3 x/y points`:** Ensure your annotator exports segmentation polygons (`>= 6` coordinates after `class_id`), not 4-number detection bounding boxes.
+- **`coordinate X outside 0..1`:** Coordinates must be normalized by image width/height into `[0.0, 1.0]`. Use `training/convert_labelme_to_yolo_seg.py` for automatic normalization and clamping.
+- **`orphan label file without matching image` / `missing label file`:** Ensure image stems in `images/<split>/` match `.txt` stems in `labels/<split>/` one-to-one.
+- **`YAML class mismatch`:** Do not reorder or rename the 9 classes in `training/apple_defects.yaml`.
