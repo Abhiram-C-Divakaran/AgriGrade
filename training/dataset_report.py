@@ -60,10 +60,22 @@ def count_processed_defect_splits(root: Path) -> dict[str, int]:
     }
 
 
+def _read_optional_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def generate_dataset_report(
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
     artifacts_dir: Path = ARTIFACTS_DIR,
+    readiness_status: bool | None = None,
+    readiness_blockers: list[str] | None = None,
 ) -> dict[str, Any]:
     resolved_manifest_dir = manifest_dir or (data_dir / "manifests")
     manifest = read_manifest(resolved_manifest_dir / "apple_dataset_manifest.csv")
@@ -84,10 +96,18 @@ def generate_dataset_report(
         if row.get("annotation_status") in {"", "unlabeled", "needs_review"}:
             unlabeled += 1
 
+    validation_rows = read_csv(resolved_manifest_dir / "image_validation_report.csv")
+    valid_images_checked = sum(1 for r in validation_rows if r.get("valid", "").lower() == "true")
+    invalid_images_checked = sum(1 for r in validation_rows if r.get("valid", "").lower() == "false")
+
     duplicates = read_csv(resolved_manifest_dir / "duplicates.csv")
     near_duplicates = read_csv(resolved_manifest_dir / "near_duplicates.csv")
     pending_near = sum(1 for row in near_duplicates if row.get("review_status") != "resolved")
     leakage = read_csv(resolved_manifest_dir / "cross_split_leakage.csv")
+    label_review = read_csv(resolved_manifest_dir / "label_review.csv")
+
+    label_report = _read_optional_json(artifacts_dir / "label_validation_report.json")
+    annotation_summary = _read_optional_json(artifacts_dir / "annotation_validation_summary.json")
 
     defect_counts = count_segmentation_instances(data_dir / "processed" / "apple_defects")
     processed_freshness_splits = count_processed_freshness_splits(data_dir / "processed" / "apple_freshness")
@@ -101,6 +121,8 @@ def generate_dataset_report(
 
     payload: dict[str, Any] = {
         "total_manifest_images": len(manifest),
+        "valid_images_checked": valid_images_checked,
+        "invalid_images_checked": invalid_images_checked,
         "freshness_counts": {cls: freshness.get(cls, 0) for cls in FRESHNESS_CLASSES},
         "freshness_other_labels": {
             k: v for k, v in freshness.items() if k not in FRESHNESS_CLASSES
@@ -113,11 +135,22 @@ def generate_dataset_report(
         "defect_instances": {cls: defect_counts.get(cls, 0) for cls in DEFECT_CLASSES},
         "rejected": rejected,
         "unlabeled_or_needs_review": unlabeled,
+        "pending_label_review": len(label_review),
+        "invalid_defect_label_count": int(label_report.get("invalid_defect_label_count", 0)),
+        "inconsistent_label_count": int(label_report.get("inconsistent_label_count", 0)),
         "exact_duplicate_records": len(duplicates),
         "near_duplicate_pairs": len(near_duplicates),
         "pending_near_duplicate_pairs": pending_near,
         "cross_split_leakage_records": len(leakage),
+        "annotation_validation": {
+            "images_checked": int(annotation_summary.get("images_checked", 0)),
+            "orphan_label_count": int(annotation_summary.get("orphan_label_count", 0)),
+            "critical_error_count": int(annotation_summary.get("critical_error_count", 0)),
+            "valid": bool(annotation_summary.get("valid", False)) if annotation_summary else None,
+        },
         "real_world_test_images": real_world_count,
+        "ready_for_training": readiness_status,
+        "readiness_blocker_count": len(readiness_blockers) if readiness_blockers is not None else None,
     }
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)

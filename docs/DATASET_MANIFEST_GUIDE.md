@@ -53,7 +53,8 @@ Tracks the current dataset release tag (`apple-dataset-v0.1`), split random seed
 | `data/manifests/duplicates.csv` | `deduplicate.py` | Exact SHA-256 duplicate records with canonical ID and `cross_split` flag |
 | `data/manifests/near_duplicates.csv` | `deduplicate.py` | Conservative 64-bit pHash pairs (`Hamming <= 6`) queued for human review (`review_status=pending` -> `resolved`) |
 | `data/manifests/cross_split_leakage.csv` | `deduplicate.py` | Any exact or near-duplicate overlap across `train`/`val`/`test`/`real_world_test` |
-| `data/manifests/label_review.csv` | `normalize_labels.py` | Ambiguous/blank freshness labels awaiting human decision (`suggested_label`, `review_status=resolved`) |
+| `data/manifests/label_review.csv` | `normalize_labels.py` | Ambiguous/blank/conflicting freshness labels awaiting human decision (`suggested_label`, `review_status=resolved`) |
+| `artifacts/label_validation_report.json` | `normalize_labels.py` | Machine-readable freshness normalization, invalid defect category, and conflicting duplicate label summary |
 | `artifacts/annotation_validation_report.csv` | `validate_annotations.py` | Per-image YOLO polygon validation log (missing/orphan labels, class IDs, `[0,1]` bounds, class-0 `apple` polygon) |
 | `artifacts/annotation_validation_summary.json` | `validate_annotations.py` | Machine-readable annotation QA summary and 9-class polygon instance counts |
 | `artifacts/annotation_previews/*.jpg` | `preview_annotations.py` | Color-coded polygon QA overlay images rendered with Pillow |

@@ -657,3 +657,166 @@ def test_full_end_to_end_phase3_pipeline_from_import_to_readiness_yes(tmp_path: 
     assert Path(readiness["readiness_report_path"]).is_file()
     assert Path(split_out["version_path"]).is_file()
 
+
+def test_dataset_discovery_flags_undocumented_and_unregistered_sources(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir)
+
+    data_utils.upsert_source_registry(
+        {
+            "dataset_name": "valid_ds",
+            "task": "freshness",
+            "source_url": "https://example.org/valid",
+            "license": "CC BY 4.0",
+        },
+        manifest_dir=manifest_dir,
+    )
+    data_utils.upsert_source_registry(
+        {
+            "dataset_name": "no_license_ds",
+            "task": "freshness",
+            "source_url": "https://example.org/missing-lic",
+            "license": "",
+        },
+        manifest_dir=manifest_dir,
+    )
+    data_utils.append_manifest(
+        [{"image_id": "img-unreg", "task": "freshness", "source_dataset": "ghost_ds"}],
+        manifest_path=manifest_dir / "apple_dataset_manifest.csv",
+    )
+    (data_dir / "staging" / "freshness" / "rogue_folder").mkdir(parents=True)
+
+    disc = prepare_all_data.discover_registered_datasets(data_dir=data_dir, manifest_dir=manifest_dir)
+    assert disc["registered_sources"] == ["valid_ds"]
+    assert disc["undocumented_sources"] == ["no_license_ds"]
+    assert disc["unregistered_manifest_sources"] == ["ghost_ds"]
+    assert disc["unregistered_staging_folders"] == ["freshness/rogue_folder"]
+
+
+def test_normalize_labels_validates_defect_categories_and_inconsistent_duplicates(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    shared_sha = "a" * 64
+    rows = [
+        {
+            "image_id": "dup-1",
+            "task": "freshness",
+            "source_dataset": "src_a",
+            "freshness_label": "fresh",
+            "defect_labels": "bruises; dark spot",
+            "sha256": shared_sha,
+        },
+        {
+            "image_id": "dup-2",
+            "task": "freshness",
+            "source_dataset": "src_b",
+            "freshness_label": "decayed",
+            "defect_labels": "unknown_blemish",
+            "sha256": shared_sha,
+        },
+    ]
+    data_utils.append_manifest(rows, manifest_path=manifest_dir / "apple_dataset_manifest.csv")
+
+    report = normalize_labels.normalize_freshness_labels(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+    )
+    assert report["valid_defect_label_rows"] == 1
+    assert report["invalid_defect_label_count"] == 1
+    assert report["inconsistent_label_count"] == 1
+    assert report["needs_review_count"] == 2
+    assert Path(report["report_path"]).is_file()
+
+    updated = {r["image_id"]: r for r in data_utils.read_manifest(manifest_dir / "apple_dataset_manifest.csv")}
+    assert updated["dup-1"]["defect_labels"] == "bruise;dark_spot"
+    assert updated["dup-1"]["freshness_label"] == "needs_review"
+    assert updated["dup-2"]["freshness_label"] == "needs_review"
+
+
+def test_prepare_all_data_8_step_orchestration_auto_splits_and_writes_full_report(tmp_path: Path) -> None:
+    """Verify evaluate_dataset_readiness executes all 8 steps including automatic splitting and reporting."""
+    data_dir = tmp_path / "data"
+    manifest_dir = data_dir / "manifests"
+    artifacts_dir = tmp_path / "artifacts"
+    data_utils.ensure_dirs(data_dir=data_dir, manifest_dir=manifest_dir, artifacts_dir=artifacts_dir)
+
+    seed = 800
+    src_fresh = tmp_path / "ext_fresh"
+    for cls in data_utils.FRESHNESS_CLASSES:
+        for i in range(3):
+            seed += 1
+            _make_distinct_image(src_fresh / cls / f"{cls}_{i}.jpg", seed=seed)
+    import_dataset.import_external_dataset(
+        source=src_fresh,
+        name="auto_fresh",
+        task="freshness",
+        source_url="https://example.org/auto-fresh",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    src_def = tmp_path / "ext_def"
+    all_lines = "\n".join(
+        [
+            "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
+            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+        ]
+    ) + "\n"
+    for i in range(3):
+        seed += 1
+        _make_distinct_image(src_def / "images" / f"def_{i}.jpg", seed=seed)
+        lbl = src_def / "labels" / f"def_{i}.txt"
+        lbl.parent.mkdir(parents=True, exist_ok=True)
+        lbl.write_text(all_lines, encoding="utf-8")
+    import_dataset.import_external_dataset(
+        source=src_def / "images",
+        name="auto_defects",
+        task="defects",
+        source_url="https://example.org/auto-defects",
+        license_name="CC BY 4.0",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    rw_dir = tmp_path / "rw_phone"
+    for i in range(2):
+        seed += 1
+        _make_distinct_image(rw_dir / f"rw_{i}.jpg", seed=seed)
+    import_custom_images.import_custom_photos(
+        source=rw_dir,
+        task="real_world_test",
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+    )
+
+    # Single call executes all 8 steps (discovery -> validate -> dedup -> labels -> auto-split -> annotations -> report -> verdict)
+    res = prepare_all_data.evaluate_dataset_readiness(
+        data_dir=data_dir,
+        manifest_dir=manifest_dir,
+        artifacts_dir=artifacts_dir,
+        freshness_min_per_class=3,
+        apple_mask_min=3,
+        defect_minimums={cls: 1 for cls in data_utils.DEFECT_CLASSES[1:]},
+        real_world_min=2,
+        auto_split=True,
+    )
+    assert res["split_executed"] is True
+    assert res["ready_for_training"] is True, f"Unexpected blockers: {res['blockers']}"
+    assert res["blockers"] == []
+
+    # Verify comprehensive dataset_report.json contains all required reporting sections
+    ds_report = json.loads((artifacts_dir / "dataset_report.json").read_text(encoding="utf-8"))
+    assert ds_report["total_manifest_images"] == 17
+    assert ds_report["invalid_images_checked"] == 0
+    assert ds_report["annotation_validation"]["valid"] is True
+    assert ds_report["annotation_validation"]["images_checked"] == 3
+    assert ds_report["ready_for_training"] is True
+    assert ds_report["readiness_blocker_count"] == 0
+
+
