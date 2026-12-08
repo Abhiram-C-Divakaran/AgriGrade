@@ -54,7 +54,9 @@ python -m uvicorn ml_backend.main:app --host 0.0.0.0 --port 8000
 - **Architecture:** Ultralytics `yolo11n-seg.pt` fine-tuned at `imgsz=640`, `epochs=80`, `batch=16`, `patience=15`, `seed=42`.
 - **Required class ID mapping** (must match [training/apple_defects.yaml](../training/apple_defects.yaml)):
   `0: apple`, `1: rot`, `2: mold`, `3: bruise`, `4: dark_spot`, `5: cut`, `6: crack`, `7: discoloration`, `8: pest_damage`.
-- **Reproduce:** `python training/train_defects.py` (automatically copies `runs/apple_defects/weights/best.pt` to `models/apple_defects_best.pt`).
+- **Mandatory training gate & provenance:** `python training/train_defects.py` automatically verifies `prepare_all_data.py` (`DATASET READY FOR TRAINING: YES`, exiting `3` if blockers remain), copies `runs/apple_defects/weights/best.pt` to `models/apple_defects_best.pt`, and writes training configuration, dataset version, split counts, and checkpoint SHA-256 to `runs/apple_defects_training_report.json`.
+- **Evaluation & visualizations:** `python training/evaluate_defects.py` evaluates the untouched `test` split (`box` and `segmentation` precision, recall, mAP50, mAP50-95, per-class metrics, confusion matrix, prediction visualization plots, dataset version, and checkpoint SHA-256 in `runs/apple_defects_eval.json`).
+- **Dual-model inference output:** When both checkpoints load cleanly (`ai_ready: true`), `ml_backend/analyzer.py` returns freshness stage & confidence, detected defects with normalized `bbox` and `mask_polygon` segmentation masks, `apple_mask_polygon`, affected surface area, quality score, grade, and recommendation.
 
 ## Current Status & Held-Out Evaluation Metrics
 

@@ -45,6 +45,7 @@ interface Defect {
   severity?: 'low' | 'medium' | 'high';
   affected_area_percent?: number;
   bbox?: [number, number, number, number];
+  mask_polygon?: [number, number][];
 }
 
 interface ModelVersion {
@@ -68,6 +69,7 @@ interface AnalysisResult {
   recommendation?: string;
   model_confidence?: number;
   explanation?: string;
+  apple_mask_polygon?: [number, number][];
   fallback_used?: boolean;
   fallback_reason?: string;
 }
@@ -652,7 +654,55 @@ export default function Grade() {
   const renderBoundingBoxes = () => {
     if (!result || !Array.isArray(result.defects) || result.defects.length === 0) return null;
 
-    return result.defects.map((defect, i) => {
+    const hasPolygons =
+      (Array.isArray(result.apple_mask_polygon) && result.apple_mask_polygon.length >= 3) ||
+      result.defects.some((d) => Array.isArray(d.mask_polygon) && d.mask_polygon.length >= 3);
+
+    const polygonLayer = hasPolygons ? (
+      <svg
+        key="segmentation-masks-svg"
+        viewBox="0 0 1000 1000"
+        preserveAspectRatio="none"
+        className="absolute inset-0 w-full h-full pointer-events-none"
+      >
+        {Array.isArray(result.apple_mask_polygon) && result.apple_mask_polygon.length >= 3 && (
+          <polygon
+            points={result.apple_mask_polygon.map(([x, y]) => `${x},${y}`).join(' ')}
+            fill="rgba(16, 185, 129, 0.08)"
+            stroke="rgba(16, 185, 129, 0.7)"
+            strokeWidth="4"
+            strokeDasharray="10 6"
+          />
+        )}
+        {result.defects.map((defect, idx) => {
+          if (!Array.isArray(defect.mask_polygon) || defect.mask_polygon.length < 3) return null;
+          const severity = defect.severity || 'low';
+          const fill =
+            severity === 'high'
+              ? 'rgba(239, 68, 68, 0.30)'
+              : severity === 'medium'
+                ? 'rgba(245, 158, 11, 0.28)'
+                : 'rgba(234, 179, 8, 0.25)';
+          const stroke =
+            severity === 'high'
+              ? 'rgba(239, 68, 68, 0.9)'
+              : severity === 'medium'
+                ? 'rgba(245, 158, 11, 0.9)'
+                : 'rgba(234, 179, 8, 0.9)';
+          return (
+            <polygon
+              key={`mask-${idx}`}
+              points={defect.mask_polygon.map(([x, y]) => `${x},${y}`).join(' ')}
+              fill={fill}
+              stroke={stroke}
+              strokeWidth="4"
+            />
+          );
+        })}
+      </svg>
+    ) : null;
+
+    const boxLayers = result.defects.map((defect, i) => {
       if (!Array.isArray(defect.bbox) || defect.bbox.length !== 4) return null;
 
       const [rawX1, rawY1, rawX2, rawY2] = defect.bbox;
@@ -710,6 +760,13 @@ export default function Grade() {
         </div>
       );
     });
+
+    return (
+      <>
+        {polygonLayer}
+        {boxLayers}
+      </>
+    );
   };
 
   const safeQualityScore =
