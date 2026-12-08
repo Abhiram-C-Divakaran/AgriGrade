@@ -23,15 +23,27 @@ from training.data_utils import (
     append_manifest,
     ensure_dirs,
     phash_file,
+    read_csv,
     safe_relative_path,
     stable_image_id,
     upsert_source_registry,
+    write_csv,
 )
 from training.evaluate_defects import DATA_ROOT, EXPECTED_NAMES, IMAGE_EXTENSIONS, load_and_validate_yaml_config
 
 SEED = 42
 TRAIN_RATIO = 0.70
 VAL_RATIO = 0.15
+AMBIGUOUS_LABELS = {"ambiguous", "needs_review", "unclear", "unknown", "review"}
+EXCLUSION_FIELDS = ["source_file", "image_path", "reason", "detail", "source_dataset"]
+ANNOTATION_REVIEW_FIELDS = [
+    "image_id",
+    "source_dataset",
+    "image_path",
+    "annotation_file",
+    "reason",
+    "review_status",
+]
 
 
 def _sha256(path: Path) -> str:
@@ -285,6 +297,7 @@ def stage_labelme_to_manifest(
     attribution: str = "",
     data_dir: Path = DATA_DIR,
     manifest_dir: Path | None = None,
+    quarantine_invalid: bool = False,
 ) -> Dict[str, Any]:
     """Convert Labelme polygon JSONs directly into Phase 3 staging + master manifest (for split_dataset.py)."""
     if not source_url.strip() or not source_license.strip():
@@ -306,15 +319,39 @@ def stage_labelme_to_manifest(
     staged_labels_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_rows: List[Dict[str, str]] = []
+    exclusions: List[Dict[str, str]] = []
+    ambiguous_queue: List[Dict[str, str]] = []
     seen_hashes: set[str] = set()
     skipped_duplicates = 0
     class_counts: Dict[str, int] = {name: 0 for name in EXPECTED_NAMES.values()}
 
+    def _log_excl(jf: Path, img_ref: str, reason: str, detail: str) -> None:
+        exclusions.append(
+            {
+                "source_file": str(jf),
+                "image_path": img_ref,
+                "reason": reason,
+                "detail": detail,
+                "source_dataset": source_name,
+            }
+        )
+
     for json_path in json_files:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if quarantine_invalid:
+                _log_excl(json_path, "", "corrupt_json", str(exc))
+                continue
+            raise
+
         image_rel = data.get("imagePath")
         if not isinstance(image_rel, str) or not image_rel.strip():
-            raise ValueError(f"{json_path}: missing 'imagePath' field.")
+            msg = f"{json_path}: missing 'imagePath' field."
+            if quarantine_invalid:
+                _log_excl(json_path, "", "missing_image_path", msg)
+                continue
+            raise ValueError(msg)
 
         img_path = (json_path.parent / image_rel).resolve()
         if not img_path.is_file():
@@ -324,40 +361,70 @@ def stage_labelme_to_manifest(
                 if json_path.with_suffix(ext).is_file()
             ]
             if not candidates:
-                raise FileNotFoundError(f"{json_path}: referenced image not found at {img_path}")
+                msg = f"{json_path}: referenced image not found at {img_path}"
+                if quarantine_invalid:
+                    _log_excl(json_path, str(img_path), "missing_image", msg)
+                    continue
+                raise FileNotFoundError(msg)
             img_path = candidates[0]
 
-        with Image.open(img_path) as opened:
-            width, height = opened.convert("RGB").size
+        try:
+            with Image.open(img_path) as opened:
+                width, height = opened.convert("RGB").size
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            msg = f"Unreadable image {img_path}: {exc}"
+            if quarantine_invalid:
+                _log_excl(json_path, str(img_path), "decode_error", msg)
+                continue
+            raise ValueError(msg) from exc
 
         digest = _sha256(img_path)
         if digest in seen_hashes:
             skipped_duplicates += 1
+            _log_excl(json_path, str(img_path), "exact_duplicate", f"sha256={digest}")
             continue
         seen_hashes.add(digest)
 
         shapes = data.get("shapes")
         if not isinstance(shapes, list) or not shapes:
-            raise ValueError(f"{json_path}: contains no polygon shapes.")
+            msg = f"{json_path}: contains no polygon shapes."
+            if quarantine_invalid:
+                _log_excl(json_path, str(img_path), "empty_annotations", msg)
+                continue
+            raise ValueError(msg)
 
         yolo_lines: List[str] = []
         present_defects: List[str] = []
         has_apple = False
+        is_ambiguous = bool((data.get("flags") or {}).get("ambiguous") or (data.get("flags") or {}).get("needs_review"))
+        invalid_reason = ""
+        invalid_detail = ""
+        local_counts: Dict[str, int] = {name: 0 for name in EXPECTED_NAMES.values()}
+
         for shape in shapes:
             raw_shape_type = str(shape.get("shape_type", "")).strip().lower()
             if raw_shape_type and raw_shape_type != "polygon":
-                raise ValueError(
+                invalid_reason = f"non_polygon_{raw_shape_type}"
+                invalid_detail = (
                     f"{json_path}: unsupported Labelme shape_type '{raw_shape_type}' "
                     "(only polygon annotations are accepted; bounding boxes are never converted into masks)."
                 )
+                break
             label = str(shape.get("label", "")).strip().lower().replace(" ", "_").replace("-", "_")
+            if label in AMBIGUOUS_LABELS:
+                is_ambiguous = True
+                continue
             if label not in name_to_id:
-                raise ValueError(f"{json_path}: unknown class label '{label}'.")
+                invalid_reason = "unknown_label"
+                invalid_detail = f"{json_path}: unknown class label '{label}'."
+                break
             points = shape.get("points")
             if not isinstance(points, list) or len(points) < 3:
-                raise ValueError(f"{json_path}: polygon for '{label}' must have at least 3 vertices.")
+                invalid_reason = "invalid_polygon_vertices"
+                invalid_detail = f"{json_path}: polygon for '{label}' must have at least 3 vertices."
+                break
             class_id = name_to_id[label]
-            class_counts[EXPECTED_NAMES[class_id]] += 1
+            local_counts[EXPECTED_NAMES[class_id]] += 1
             if class_id == 0:
                 has_apple = True
             elif EXPECTED_NAMES[class_id] not in present_defects:
@@ -371,8 +438,35 @@ def stage_labelme_to_manifest(
                 norm_coords.append(f"{ny:.6f}")
             yolo_lines.append(f"{class_id} " + " ".join(norm_coords))
 
+        if invalid_reason:
+            if quarantine_invalid:
+                _log_excl(json_path, str(img_path), invalid_reason, invalid_detail)
+                continue
+            raise ValueError(invalid_detail)
+
+        if is_ambiguous:
+            ambiguous_queue.append(
+                {
+                    "image_id": stable_image_id(source_name, digest),
+                    "source_dataset": source_name,
+                    "image_path": str(img_path),
+                    "annotation_file": str(json_path),
+                    "reason": "flagged_ambiguous_in_labelme",
+                    "review_status": "pending",
+                }
+            )
+            _log_excl(json_path, str(img_path), "ambiguous_flagged_for_review", "Routed to annotation_review.csv")
+            continue
+
         if not has_apple:
-            raise ValueError(f"{json_path}: missing foreground 'apple' (class 0) polygon.")
+            msg = f"{json_path}: missing foreground 'apple' (class 0) polygon."
+            if quarantine_invalid:
+                _log_excl(json_path, str(img_path), "missing_apple_polygon", msg)
+                continue
+            raise ValueError(msg)
+
+        for cls_name, cnt in local_counts.items():
+            class_counts[cls_name] += cnt
 
         image_id = stable_image_id(source_name, digest)
         dest_img = staging_root / f"{image_id}{img_path.suffix.lower()}"
@@ -410,6 +504,24 @@ def stage_labelme_to_manifest(
     manifest_path = resolved_manifest_dir / "apple_dataset_manifest.csv"
     append_manifest(manifest_rows, manifest_path=manifest_path)
 
+    exclusions_path = resolved_manifest_dir / f"annotation_exclusions_{source_name}.csv"
+    write_csv(exclusions_path, exclusions, EXCLUSION_FIELDS)
+
+    review_path = resolved_manifest_dir / "annotation_review.csv"
+    existing_reviews = read_csv(review_path)
+    by_key = {
+        (r.get("source_dataset", ""), r.get("image_path", "")): r
+        for r in existing_reviews
+        if r.get("image_path")
+    }
+    for row in ambiguous_queue:
+        key = (row["source_dataset"], row["image_path"])
+        prev = by_key.get(key)
+        if prev and prev.get("review_status", "").strip().lower() == "resolved":
+            continue
+        by_key[key] = row
+    write_csv(review_path, list(by_key.values()), ANNOTATION_REVIEW_FIELDS)
+
     present_classes = [cls for cls, cnt in class_counts.items() if cnt > 0]
     upsert_source_registry(
         {
@@ -419,7 +531,7 @@ def stage_labelme_to_manifest(
             "license": source_license.strip(),
             "license_url": license_url.strip(),
             "download_date": date.today().isoformat(),
-            "original_image_count": str(len(manifest_rows) + skipped_duplicates),
+            "original_image_count": str(len(manifest_rows) + len(exclusions)),
             "usable_image_count": str(len(manifest_rows)),
             "classes_available": ",".join(present_classes),
             "annotation_type": "polygon_segmentation",
@@ -436,8 +548,12 @@ def stage_labelme_to_manifest(
         "source_name": source_name,
         "staging_dir": str(staging_root),
         "manifest_path": str(manifest_path),
+        "exclusions_report": str(exclusions_path),
+        "annotation_review_queue": str(review_path),
         "annotation_type": "polygon_segmentation",
         "converted_images": len(manifest_rows),
+        "excluded_count": len(exclusions),
+        "ambiguous_flagged_count": len(ambiguous_queue),
         "skipped_duplicates": skipped_duplicates,
         "class_polygon_counts": class_counts,
         "missing_defect_classes": missing_defect_classes,
@@ -457,6 +573,11 @@ def main() -> None:
     parser.add_argument("--license-url", default="", help="Optional license URL (staging mode).")
     parser.add_argument("--attribution", default="", help="Attribution statement for provenance.")
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument(
+        "--quarantine-invalid",
+        action="store_true",
+        help="In staging mode, log invalid/non-polygon/missing-apple files to annotation_exclusions_<source>.csv instead of aborting.",
+    )
     args = parser.parse_args()
 
     if args.mode == "staging":
@@ -469,6 +590,7 @@ def main() -> None:
             attribution=args.attribution,
             data_dir=DATA_DIR,
             manifest_dir=MANIFEST_DIR,
+            quarantine_invalid=args.quarantine_invalid,
         )
     else:
         result = convert_labelme_directory(

@@ -10,7 +10,7 @@ Do **not** launch final production training for either checkpoint until the cons
 python training/prepare_all_data.py
 ```
 
-Proceed to model training only when the command exits `0` and prints `DATASET READY FOR TRAINING: YES` (confirming `>= 1,000` unique originals per freshness class, `>= 3,000` `apple` foreground masks, all 8 defect polygon minimums, `>= 200` held-out real-world phone photos, zero unresolved label/duplicate reviews, valid annotations, and zero cross-split leakage). See [data/README.md](../data/README.md) for dataset ingestion, review workflows, and readiness report interpretation.
+Proceed to model training only when the command exits `0` and prints `DATASET READY FOR TRAINING: YES` (confirming `>= 1,000` unique originals per freshness class, `>= 3,000` `apple` foreground masks, all 8 defect polygon minimums, `>= 200` held-out real-world phone photos, zero unresolved label/duplicate/ambiguous-annotation reviews, valid annotations, and zero cross-split leakage). Use `python training/defect_acquisition_plan.py` to track actual verified imported & polygon-annotated coverage vs conservative targets, and see [data/README.md](../data/README.md) and [data/manifests/verified_dataset_catalog.json](../data/manifests/verified_dataset_catalog.json) for licensed dataset acquisition, annotation batch packaging, and readiness report interpretation.
 
 Once the dataset gate passes, run training and evaluation in order:
 

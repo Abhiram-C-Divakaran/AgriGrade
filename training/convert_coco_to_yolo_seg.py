@@ -23,17 +23,30 @@ from training.data_utils import (
     append_manifest,
     ensure_dirs,
     phash_file,
+    read_csv,
     safe_relative_path,
     sha256_file,
     stable_image_id,
     upsert_source_registry,
     validate_image,
+    write_csv,
 )
 from training.evaluate_defects import DATA_ROOT, EXPECTED_NAMES, load_and_validate_yaml_config
 
 SEED = 42
 TRAIN_RATIO = 0.70
 VAL_RATIO = 0.15
+
+AMBIGUOUS_LABELS = {"ambiguous", "needs_review", "unclear", "unknown", "review"}
+EXCLUSION_FIELDS = ["source_file", "image_path", "reason", "detail", "source_dataset"]
+ANNOTATION_REVIEW_FIELDS = [
+    "image_id",
+    "source_dataset",
+    "image_path",
+    "annotation_file",
+    "reason",
+    "review_status",
+]
 
 CATEGORY_ALIASES: dict[str, str] = {
     "apple": "apple",
@@ -67,8 +80,10 @@ CATEGORY_ALIASES: dict[str, str] = {
 }
 
 
-def _normalize_category_name(raw_name: str, name_to_id: dict[str, int]) -> tuple[str, int]:
+def _normalize_category_name(raw_name: str, name_to_id: dict[str, int]) -> tuple[str, int | None]:
     key = raw_name.strip().lower().replace("-", "_").replace(" ", "_")
+    if key in AMBIGUOUS_LABELS:
+        return "ambiguous", None
     canonical = CATEGORY_ALIASES.get(key, key)
     if canonical not in name_to_id:
         raise ValueError(
@@ -76,6 +91,27 @@ def _normalize_category_name(raw_name: str, name_to_id: dict[str, int]) -> tuple
             f"Expected one of: {sorted(name_to_id.keys())}"
         )
     return canonical, name_to_id[canonical]
+
+
+def _append_annotation_review(
+    review_rows: list[dict[str, str]],
+    manifest_dir: Path,
+) -> Path:
+    review_path = manifest_dir / "annotation_review.csv"
+    existing = read_csv(review_path)
+    by_key = {
+        (row.get("source_dataset", ""), row.get("image_path", "")): row
+        for row in existing
+        if row.get("image_path")
+    }
+    for row in review_rows:
+        key = (row.get("source_dataset", ""), row.get("image_path", ""))
+        prev = by_key.get(key)
+        if prev and prev.get("review_status", "").strip().lower() == "resolved":
+            continue
+        by_key[key] = {field: str(row.get(field, "")) for field in ANNOTATION_REVIEW_FIELDS}
+    write_csv(review_path, list(by_key.values()), ANNOTATION_REVIEW_FIELDS)
+    return review_path
 
 
 def _split_records(records: list[Any], seed: int = SEED) -> tuple[list[Any], list[Any], list[Any]]:
@@ -114,8 +150,10 @@ def _resolve_image_file(images_dir: Path, file_name: str) -> Path:
 def _parse_coco_polygons(
     coco_json: Path,
     images_dir: Path,
+    source_name: str,
     minimum_size: int = 128,
-) -> tuple[list[dict[str, Any]], int]:
+    quarantine_invalid: bool = False,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, str]], list[dict[str, str]]]:
     if not coco_json.is_file():
         raise FileNotFoundError(f"COCO/CVAT JSON annotation file not found: {coco_json}")
     if not images_dir.is_dir():
@@ -134,7 +172,7 @@ def _parse_coco_polygons(
     if not isinstance(raw_categories, list) or not isinstance(raw_images, list) or not isinstance(raw_annotations, list):
         raise ValueError(f"{coco_json}: missing 'images', 'categories', or 'annotations' arrays.")
 
-    cat_id_to_target: dict[int, tuple[str, int]] = {}
+    cat_id_to_target: dict[int, tuple[str, int | None]] = {}
     for cat in raw_categories:
         cat_id = int(cat["id"])
         cat_name = str(cat.get("name", ""))
@@ -145,75 +183,150 @@ def _parse_coco_polygons(
         anns_by_image[int(ann["image_id"])].append(ann)
 
     parsed_records: list[dict[str, Any]] = []
+    exclusions: list[dict[str, str]] = []
+    ambiguous_queue: list[dict[str, str]] = []
     seen_hashes: set[str] = set()
     skipped_duplicates = 0
+
+    def _record_exclusion(img_ref: str, reason: str, detail: str) -> None:
+        exclusions.append(
+            {
+                "source_file": str(coco_json),
+                "image_path": img_ref,
+                "reason": reason,
+                "detail": detail,
+                "source_dataset": source_name,
+            }
+        )
 
     for img_entry in raw_images:
         img_id_num = int(img_entry["id"])
         file_name = str(img_entry.get("file_name", "")).strip()
         if not file_name:
-            raise ValueError(f"{coco_json}: image entry {img_id_num} missing 'file_name'.")
+            msg = f"{coco_json}: image entry {img_id_num} missing 'file_name'."
+            if quarantine_invalid:
+                _record_exclusion("", "missing_file_name", msg)
+                continue
+            raise ValueError(msg)
 
-        img_path = _resolve_image_file(images_dir, file_name)
+        try:
+            img_path = _resolve_image_file(images_dir, file_name)
+        except FileNotFoundError as exc:
+            if quarantine_invalid:
+                _record_exclusion(file_name, "missing_image", str(exc))
+                continue
+            raise
+
         validation = validate_image(img_path, minimum_size=minimum_size)
         if not validation.valid:
-            raise ValueError(f"Invalid image '{img_path}': {validation.reason}")
+            msg = f"Invalid image '{img_path}': {validation.reason}"
+            if quarantine_invalid:
+                _record_exclusion(str(img_path), validation.reason, msg)
+                continue
+            raise ValueError(msg)
 
         digest = sha256_file(img_path)
         if digest in seen_hashes:
             skipped_duplicates += 1
+            _record_exclusion(str(img_path), "exact_duplicate", f"sha256={digest}")
             continue
         seen_hashes.add(digest)
 
         img_anns = anns_by_image.get(img_id_num, [])
         if not img_anns:
-            raise ValueError(f"{coco_json}: image '{file_name}' has no annotations.")
+            msg = f"{coco_json}: image '{file_name}' has no annotations."
+            if quarantine_invalid:
+                _record_exclusion(str(img_path), "empty_annotations", msg)
+                continue
+            raise ValueError(msg)
 
         yolo_lines: list[str] = []
         present_defects: list[str] = []
         has_apple = False
+        is_ambiguous = False
+        invalid_reason = ""
+        invalid_detail = ""
 
         for ann in img_anns:
             cat_id = int(ann["category_id"])
             if cat_id not in cat_id_to_target:
-                raise ValueError(f"{coco_json}: annotation {ann.get('id')} references unknown category_id {cat_id}.")
+                invalid_reason = "unknown_category"
+                invalid_detail = f"{coco_json}: annotation {ann.get('id')} references unknown category_id {cat_id}."
+                break
             canonical_name, target_class_id = cat_id_to_target[cat_id]
+            attrs = ann.get("attributes") if isinstance(ann.get("attributes"), dict) else {}
+            ambig_flag = str(attrs.get("ambiguous", "")).strip().lower() in {"true", "1", "yes"}
+            if canonical_name == "ambiguous" or target_class_id is None or ambig_flag:
+                is_ambiguous = True
+                continue
 
             seg = ann.get("segmentation")
             # Anti-fabrication guard: reject bbox-only or RLE-only entries that lack polygon vertex lists.
             if not isinstance(seg, list) or not seg:
-                raise ValueError(
+                invalid_reason = "bbox_or_rle_not_polygon"
+                invalid_detail = (
                     f"{coco_json}: annotation {ann.get('id')} for '{file_name}' has no polygon segmentation "
                     "(bounding boxes and RLE masks cannot be converted into synthetic polygon annotations)."
                 )
+                break
 
             for poly in seg:
                 if not isinstance(poly, list) or len(poly) < 6 or len(poly) % 2 != 0:
-                    raise ValueError(
+                    invalid_reason = "invalid_polygon_vertices"
+                    invalid_detail = (
                         f"{coco_json}: annotation {ann.get('id')} for '{file_name}' has an invalid polygon "
                         f"(expected >= 6 even x/y pixel coordinates, got {len(poly) if isinstance(poly, list) else type(poly).__name__})."
                     )
+                    break
                 norm_coords: list[str] = []
                 for idx in range(0, len(poly), 2):
                     px = float(poly[idx])
                     py = float(poly[idx + 1])
                     if not (math.isfinite(px) and math.isfinite(py)):
-                        raise ValueError(f"{coco_json}: non-finite polygon coordinate in '{file_name}'.")
+                        invalid_reason = "non_finite_coordinate"
+                        invalid_detail = f"{coco_json}: non-finite polygon coordinate in '{file_name}'."
+                        break
                     nx = max(0.0, min(1.0, px / float(validation.width)))
                     ny = max(0.0, min(1.0, py / float(validation.height)))
                     norm_coords.append(f"{nx:.6f}")
                     norm_coords.append(f"{ny:.6f}")
+                if invalid_reason:
+                    break
 
                 yolo_lines.append(f"{target_class_id} " + " ".join(norm_coords))
                 if target_class_id == 0:
                     has_apple = True
                 elif canonical_name not in present_defects:
                     present_defects.append(canonical_name)
+            if invalid_reason:
+                break
+
+        if invalid_reason:
+            if quarantine_invalid:
+                _record_exclusion(str(img_path), invalid_reason, invalid_detail)
+                continue
+            raise ValueError(invalid_detail)
+
+        if is_ambiguous:
+            ambiguous_queue.append(
+                {
+                    "image_id": stable_image_id(source_name, digest),
+                    "source_dataset": source_name,
+                    "image_path": str(img_path),
+                    "annotation_file": str(coco_json),
+                    "reason": "flagged_ambiguous_in_cvat_coco",
+                    "review_status": "pending",
+                }
+            )
+            _record_exclusion(str(img_path), "ambiguous_flagged_for_review", "Routed to annotation_review.csv")
+            continue
 
         if not has_apple:
-            raise ValueError(
-                f"{coco_json}: image '{file_name}' is missing the required foreground 'apple' (class 0) polygon."
-            )
+            msg = f"{coco_json}: image '{file_name}' is missing the required foreground 'apple' (class 0) polygon."
+            if quarantine_invalid:
+                _record_exclusion(str(img_path), "missing_apple_polygon", msg)
+                continue
+            raise ValueError(msg)
 
         parsed_records.append(
             {
@@ -227,9 +340,9 @@ def _parse_coco_polygons(
             }
         )
 
-    if not parsed_records:
+    if not parsed_records and not quarantine_invalid:
         raise ValueError(f"{coco_json}: no valid annotated images found.")
-    return parsed_records, skipped_duplicates
+    return parsed_records, skipped_duplicates, exclusions, ambiguous_queue
 
 
 def convert_coco_to_yolo_seg(
@@ -246,6 +359,7 @@ def convert_coco_to_yolo_seg(
     manifest_dir: Path | None = None,
     minimum_size: int = 128,
     seed: int = SEED,
+    quarantine_invalid: bool = False,
 ) -> dict[str, Any]:
     """Convert CVAT/COCO 1.0 polygon JSON exports to Phase 3 staging or processed YOLO11-seg splits."""
     if mode not in {"staging", "processed"}:
@@ -253,10 +367,12 @@ def convert_coco_to_yolo_seg(
     if not source_url.strip() or not source_license.strip():
         raise ValueError("A documented source URL and license are required before converting annotations.")
 
-    records, skipped_duplicates = _parse_coco_polygons(
+    records, skipped_duplicates, exclusions, ambiguous_queue = _parse_coco_polygons(
         coco_json=coco_json,
         images_dir=images_dir,
+        source_name=source_name,
         minimum_size=minimum_size,
+        quarantine_invalid=quarantine_invalid,
     )
 
     class_counts: dict[str, int] = {name: 0 for name in DEFECT_CLASSES}
@@ -316,6 +432,10 @@ def convert_coco_to_yolo_seg(
         manifest_path = resolved_manifest_dir / "apple_dataset_manifest.csv"
         append_manifest(manifest_rows, manifest_path=manifest_path)
 
+        exclusions_path = resolved_manifest_dir / f"annotation_exclusions_{source_name}.csv"
+        write_csv(exclusions_path, exclusions, EXCLUSION_FIELDS)
+        review_path = _append_annotation_review(ambiguous_queue, resolved_manifest_dir)
+
         present_classes = [cls for cls, cnt in class_counts.items() if cnt > 0]
         upsert_source_registry(
             {
@@ -325,7 +445,7 @@ def convert_coco_to_yolo_seg(
                 "license": source_license.strip(),
                 "license_url": license_url.strip(),
                 "download_date": date.today().isoformat(),
-                "original_image_count": str(len(records) + skipped_duplicates),
+                "original_image_count": str(len(records) + len(exclusions)),
                 "usable_image_count": str(len(records)),
                 "classes_available": ",".join(present_classes),
                 "annotation_type": "polygon_segmentation",
@@ -339,8 +459,12 @@ def convert_coco_to_yolo_seg(
             "source_name": source_name,
             "staging_dir": str(staging_root),
             "manifest_path": str(manifest_path),
+            "exclusions_report": str(exclusions_path),
+            "annotation_review_queue": str(review_path),
             "annotation_type": "polygon_segmentation",
             "converted_images": len(records),
+            "excluded_count": len(exclusions),
+            "ambiguous_flagged_count": len(ambiguous_queue),
             "skipped_duplicates": skipped_duplicates,
             "class_polygon_counts": class_counts,
             "missing_defect_classes": missing_defect_classes,
@@ -449,6 +573,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DATA_ROOT)
     parser.add_argument("--minimum-size", type=int, default=128)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument(
+        "--quarantine-invalid",
+        action="store_true",
+        help="Log invalid/bbox-only/missing-apple records to annotation_exclusions_<source>.csv instead of aborting.",
+    )
     return parser.parse_args()
 
 
@@ -468,6 +597,7 @@ def main() -> None:
         manifest_dir=MANIFEST_DIR,
         minimum_size=args.minimum_size,
         seed=args.seed,
+        quarantine_invalid=args.quarantine_invalid,
     )
     print(json.dumps(result, indent=2))
 

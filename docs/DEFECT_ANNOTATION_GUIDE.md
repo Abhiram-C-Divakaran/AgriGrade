@@ -64,34 +64,50 @@ Coordinates must be normalized to 0..1 and each polygon needs at least three poi
 ## Conversion & QA commands
 
 ```bash
-# Convert CVAT / COCO 1.0 polygon JSON export into Phase 3 staging (or --mode processed for direct YOLO splits)
+# 1. Package unlabeled licensed RGB images with CVAT polygon schema, Labelme labels, and QA checklist
+python training/prepare_annotation_batch.py \
+  --batch-name phase5_apple_defects_batch_001 \
+  --max-images 200 \
+  --include-freshness-pool
+
+# 2. Convert CVAT / COCO 1.0 polygon JSON export into Phase 3 staging (logging exclusions & ambiguous review)
 python training/convert_coco_to_yolo_seg.py \
   --coco-json path/to/instances_default.json \
   --images-dir path/to/images \
   --source-name cvat_apple_defects \
   --source-url local_capture \
   --license "user-owned" \
-  --mode staging
+  --mode staging \
+  --quarantine-invalid
 
-# Convert Labelme polygon JSON annotations into Phase 3 staging (or --mode processed)
+# 3. Or convert Labelme polygon JSON annotations into Phase 3 staging (or --mode processed)
 python training/convert_labelme_to_yolo_seg.py \
   --input-dir path/to/labelme_annotated_apples \
   --mode staging \
   --source-name "AgriGrade Manual Polygon Set" \
   --url local_capture \
-  --license "CC BY 4.0"
+  --license "CC BY 4.0" \
+  --quarantine-invalid
 
-# Audit exact per-class polygon deficits and generate acquisition priorities
+# 4. Audit exact per-class polygon deficits and verified-vs-target coverage
 python training/defect_acquisition_plan.py
 
-# Validate YAML class mapping, image-label pairing, orphan labels, coordinates, and class-0 apple polygons
+# 5. Validate YAML class mapping, image-label pairing, orphan labels, coordinates, and class-0 apple polygons
 python training/validate_annotations.py --dataset data/processed/apple_defects
 
-# Render color-coded polygon previews to artifacts/annotation_previews/ for manual visual QA
+# 6. Render color-coded polygon previews to artifacts/annotation_previews/ for manual visual QA
 python training/preview_annotations.py --dataset data/processed/apple_defects --count 50
 ```
 
-> **Strict Anti-Fabrication Policy:** Never convert image-level classification labels or rectangular bounding boxes into segmentation polygons. Both `convert_coco_to_yolo_seg.py` and `convert_labelme_to_yolo_seg.py` automatically reject bbox-only annotations and images missing class `0` (`apple`).
+> **Strict Anti-Fabrication Policy:** Never convert image-level classification labels or rectangular bounding boxes into segmentation polygons. Both `convert_coco_to_yolo_seg.py` and `convert_labelme_to_yolo_seg.py` automatically reject or quarantine (`--quarantine-invalid`) bbox-only annotations and images missing class `0` (`apple`) into `data/manifests/annotation_exclusions_<source>.csv`.
+
+## Human Reviewer QA Checklist
+
+1. **Foreground mask present:** Every image contains a tight `0: apple` polygon excluding hands, trays, shadows, and background.
+2. **True polygon boundaries:** Polygons trace actual visible defect borders (never coarse boxes or guessed interiors).
+3. **Class consistency:** Soft decomposed tissue is labeled `rot` (not `dark_spot`); visible fungal-like growth is `mold`; localized dents without breakdown are `bruise`; open slices/punctures are `cut`; skin splits are `crack`.
+4. **Ambiguous images quarantined:** Any blurred, occluded, or borderline blemish is tagged `ambiguous` (routed to `data/manifests/annotation_review.csv`) rather than guessed.
+5. **Visual preview sign-off:** Inspect at least 50 rendered overlays in `artifacts/annotation_previews/` before running `python training/prepare_all_data.py`.
 
 ## Common annotation QA errors & fixes
 

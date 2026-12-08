@@ -355,7 +355,7 @@ def evaluate_dataset_readiness(
             "(see data/manifests/cross_split_leakage.csv)."
         )
 
-    # Step 6: Validate YOLO segmentation annotations
+    # Step 6: Validate YOLO segmentation annotations & human annotation review queue
     ann_summary = validate_yolo_annotations(
         dataset_root=data_dir / "processed" / "apple_defects",
         yaml_config=yaml_config,
@@ -366,6 +366,20 @@ def evaluate_dataset_readiness(
             f"YOLO segmentation annotation validation failed with {ann_summary['critical_error_count']} critical error(s) "
             f"(see {ann_summary['report_csv']})."
         )
+
+    annotation_review_rows = read_csv(resolved_manifest_dir / "annotation_review.csv")
+    pending_annotation_review = sum(
+        1 for row in annotation_review_rows if row.get("review_status", "").strip().lower() != "resolved"
+    )
+    if pending_annotation_review > 0:
+        blockers.append(
+            f"{pending_annotation_review} ambiguous defect annotation image(s) still require human review "
+            "(resolve data/manifests/annotation_review.csv and re-import corrected polygons)."
+        )
+
+    excluded_annotations_count = sum(
+        len(read_csv(path)) for path in sorted(resolved_manifest_dir.glob("annotation_exclusions_*.csv"))
+    )
 
     # Step 7: Audit manifest counts, splits, and real-world held-out set
     manifest = read_manifest(manifest_file)
@@ -484,6 +498,8 @@ def evaluate_dataset_readiness(
             "invalid_defect_labels": label_summary["invalid_defect_label_count"],
             "inconsistent_labels": label_summary["inconsistent_label_count"],
             "annotation_critical_errors": ann_summary["critical_error_count"],
+            "pending_annotation_review": pending_annotation_review,
+            "excluded_annotations_logged": excluded_annotations_count,
         },
         "blockers": blockers,
     }

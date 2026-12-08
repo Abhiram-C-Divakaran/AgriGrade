@@ -21,9 +21,10 @@ data/
 ├── real_world_test/                # Strictly held-out smartphone photos (never trained on)
 ├── rejected/                       # Corrupted, invalid-format, or undersized rejected images
 └── manifests/
-    ├── apple_dataset_manifest.csv  # Master manifest template / ledger
-    ├── dataset_sources.csv         # Licensed source registry
-    └── dataset_version.json        # Dataset version metadata
+    ├── apple_dataset_manifest.csv    # Master manifest template / ledger
+    ├── dataset_sources.csv           # Licensed source registry (with annotation_type)
+    ├── dataset_version.json          # Dataset version metadata
+    └── verified_dataset_catalog.json # Audited public sources, SPDX licenses, and exclusions
 ```
 
 ---
@@ -135,6 +136,16 @@ Required 9-class mapping in `training/apple_defects.yaml`:
 
 Every labeled image **must** include at least one `0: apple` foreground polygon plus polygons for every visible defect (`1..8`). See [docs/DEFECT_ANNOTATION_GUIDE.md](../docs/DEFECT_ANNOTATION_GUIDE.md).
 
+### Package Unlabeled RGB Pools for CVAT / Labelme Annotation
+
+```bash
+# Export a polygon-ready batch (cvat_labels.json, labelme_labels.txt, batch_manifest.csv, REVIEW_CHECKLIST.md)
+python training/prepare_annotation_batch.py \
+  --batch-name phase5_apple_defects_batch_001 \
+  --max-images 200 \
+  --include-freshness-pool
+```
+
 ### Convert CVAT (COCO 1.0 JSON) or Labelme Polygons into Phase 3 Staging / YOLO Splits
 
 ```bash
@@ -145,7 +156,8 @@ python training/convert_coco_to_yolo_seg.py \
   --source-name cvat_apple_batch_1 \
   --source-url https://example.org/cvat-batch-1 \
   --license "CC BY 4.0" \
-  --mode staging
+  --mode staging \
+  --quarantine-invalid
 
 # Option B: Labelme polygon JSON annotations -> Phase 3 staging (or --mode processed for direct splits)
 python training/convert_labelme_to_yolo_seg.py \
@@ -153,18 +165,19 @@ python training/convert_labelme_to_yolo_seg.py \
   --mode staging \
   --source-name labelme_apple_batch_1 \
   --url local_capture \
-  --license "user-owned"
+  --license "user-owned" \
+  --quarantine-invalid
 ```
 
-Both converters enforce strict anti-fabrication checks: bounding-box-only entries (`segmentation: []`, RLE dicts, or Labelme `shape_type="rectangle"`) and images missing a foreground `0: apple` polygon are rejected automatically.
+Both converters enforce strict anti-fabrication checks: bounding-box-only entries (`segmentation: []`, RLE dicts, or Labelme `shape_type="rectangle"`) and images missing a foreground `0: apple` polygon are never silently dropped or converted to fake masks—with `--quarantine-invalid`, every exclusion is logged to `data/manifests/annotation_exclusions_<source>.csv` and ambiguous images are queued in `data/manifests/annotation_review.csv`.
 
-### Audit Missing Defect Classes & Generate Acquisition Plan
+### Audit Missing Defect Classes & Generate Verified-vs-Target Acquisition Report
 
 ```bash
 python training/defect_acquisition_plan.py
 ```
 
-Writes itemized per-class deficits, priority tiers (`P0_CRITICAL` / `P1_HIGH` / `P2_MEDIUM`), and verified RGB source pools to `artifacts/defect_acquisition_plan.json` and `artifacts/defect_acquisition_plan.md`.
+Writes verified imported counts, polygon-annotated image & instance counts per class, remaining deficits, source provenance & licenses, duplicate/leakage counts, invalid/excluded/ambiguous annotation counts, split distribution, real-world test coverage, audited public catalog (`data/manifests/verified_dataset_catalog.json`), and live readiness blockers to `artifacts/defect_acquisition_plan.json` and `artifacts/defect_acquisition_plan.md`.
 
 ### Validate Segmentation Annotations & Generate Visual QA Previews
 
