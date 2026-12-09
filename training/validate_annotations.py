@@ -51,11 +51,46 @@ def validate_yaml_classes(yaml_path: Path = DEFAULT_YAML_CONFIG) -> list[str]:
     return errors
 
 
+def _polygon_area_normalized(coords: list[float]) -> float:
+    """Compute polygon area in normalized [0, 1]^2 coordinates via the shoelace formula."""
+    xs = coords[0::2]
+    ys = coords[1::2]
+    n = len(xs)
+    if n < 3:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        total += xs[i] * ys[j] - xs[j] * ys[i]
+    return abs(total) * 0.5
+
+
+def _is_axis_aligned_rectangle(coords: list[float], tol: float = 1e-3) -> bool:
+    """Detect suspicious 4-vertex axis-aligned boxes on defect classes (possible bbox-to-mask shortcut)."""
+    if len(coords) != 8:
+        return False
+    pts = [(coords[i], coords[i + 1]) for i in range(0, 8, 2)]
+    xs = sorted({round(p[0], 3) for p in pts})
+    ys = sorted({round(p[1], 3) for p in pts})
+    if len(xs) != 2 or len(ys) != 2:
+        return False
+    expected_corners = {(xs[0], ys[0]), (xs[1], ys[0]), (xs[1], ys[1]), (xs[0], ys[1])}
+    rounded_pts = {(round(p[0], 3), round(p[1], 3)) for p in pts}
+    return rounded_pts == expected_corners and (xs[1] - xs[0]) > tol and (ys[1] - ys[0]) > tol
+
+
 def validate_label(label_path: Path) -> tuple[list[str], dict[str, int]]:
+    errors, counts, _warnings = validate_label_detailed(label_path)
+    return errors, counts
+
+
+def validate_label_detailed(label_path: Path) -> tuple[list[str], dict[str, int], list[str]]:
     errors: list[str] = []
+    warnings: list[str] = []
     counts: dict[str, int] = {cls: 0 for cls in DEFECT_CLASSES}
     apple_seen = False
     non_empty_lines = 0
+    seen_polygons: dict[tuple[tuple[float, float], ...], list[int]] = {}
 
     for line_number, raw in enumerate(label_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
@@ -78,6 +113,7 @@ def validate_label(label_path: Path) -> tuple[list[str], dict[str, int]]:
             continue
 
         coord_valid = True
+        parsed_coords: list[float] = []
         for index, value in enumerate(values):
             try:
                 number = float(value)
@@ -88,8 +124,37 @@ def validate_label(label_path: Path) -> tuple[list[str], dict[str, int]]:
             if not math.isfinite(number) or not 0.0 <= number <= 1.0:
                 errors.append(f"line {line_number}: coordinate {number} outside 0..1")
                 coord_valid = False
+                continue
+            parsed_coords.append(number)
 
         if coord_valid:
+            if _polygon_area_normalized(parsed_coords) <= 1e-6:
+                errors.append(f"line {line_number}: degenerate zero-area polygon")
+                continue
+
+            poly_sig = tuple(
+                sorted(
+                    (round(parsed_coords[i], 4), round(parsed_coords[i + 1], 4))
+                    for i in range(0, len(parsed_coords), 2)
+                )
+            )
+            prev_classes = seen_polygons.setdefault(poly_sig, [])
+            if class_id in prev_classes:
+                errors.append(f"line {line_number}: duplicate identical polygon for class {DEFECT_CLASSES[class_id]}")
+                continue
+            if prev_classes:
+                prior_names = ", ".join(DEFECT_CLASSES[c] for c in prev_classes)
+                errors.append(
+                    f"line {line_number}: conflicting class '{DEFECT_CLASSES[class_id]}' shares identical polygon with '{prior_names}'"
+                )
+                continue
+            prev_classes.append(class_id)
+
+            if class_id != 0 and _is_axis_aligned_rectangle(parsed_coords):
+                warnings.append(
+                    f"line {line_number}: class '{DEFECT_CLASSES[class_id]}' is a 4-point axis-aligned rectangle; verify it is not a converted bounding box"
+                )
+
             counts[DEFECT_CLASSES[class_id]] += 1
             if class_id == 0:
                 apple_seen = True
@@ -98,7 +163,7 @@ def validate_label(label_path: Path) -> tuple[list[str], dict[str, int]]:
         errors.append("label file is empty")
     elif not apple_seen:
         errors.append("missing apple foreground polygon (class 0)")
-    return errors, counts
+    return errors, counts, warnings
 
 
 def validate_yolo_annotations(
@@ -109,6 +174,7 @@ def validate_yolo_annotations(
     yaml_errors = validate_yaml_classes(yaml_config)
     rows: list[dict[str, str]] = []
     orphan_labels: list[str] = []
+    bbox_like_warnings: list[dict[str, str]] = []
     critical = len(yaml_errors)
     total = 0
     class_counts: dict[str, int] = {cls: 0 for cls in DEFECT_CLASSES}
@@ -154,8 +220,10 @@ def validate_yolo_annotations(
             if not label.exists():
                 errors.append("missing label file")
             else:
-                lbl_errors, lbl_counts = validate_label(label)
+                lbl_errors, lbl_counts, lbl_warnings = validate_label_detailed(label)
                 errors.extend(lbl_errors)
+                for warn in lbl_warnings:
+                    bbox_like_warnings.append({"split": split, "label": str(label), "warning": warn})
                 for cls_name, cnt in lbl_counts.items():
                     class_counts[cls_name] += cnt
 
@@ -182,6 +250,8 @@ def validate_yolo_annotations(
         "split_image_counts": split_image_counts,
         "class_instance_counts": class_counts,
         "orphan_label_count": len(orphan_labels),
+        "bbox_like_warning_count": len(bbox_like_warnings),
+        "bbox_like_warnings": bbox_like_warnings[:50],
         "critical_error_count": critical,
         "valid": critical == 0,
         "report_csv": str(report_csv),

@@ -16,6 +16,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from training.annotation_audit import append_annotation_audit_events
 from training.data_utils import (
     DATA_DIR,
     DEFECT_CLASSES,
@@ -436,6 +437,28 @@ def convert_coco_to_yolo_seg(
         write_csv(exclusions_path, exclusions, EXCLUSION_FIELDS)
         review_path = _append_annotation_review(ambiguous_queue, resolved_manifest_dir)
 
+        audit_events: list[dict[str, str]] = [
+            {
+                "image_id": row["image_id"],
+                "source_dataset": source_name,
+                "status": "accepted",
+                "reason": "valid_cvat_coco_polygons",
+                "artifact_path": row["current_path"],
+            }
+            for row in manifest_rows
+        ]
+        for excl in exclusions:
+            audit_events.append(
+                {
+                    "image_id": "",
+                    "source_dataset": source_name,
+                    "status": "ambiguous_review" if excl["reason"] == "ambiguous_flagged_for_review" else "quarantined",
+                    "reason": excl["reason"],
+                    "artifact_path": excl["image_path"],
+                }
+            )
+        audit_trail_path = append_annotation_audit_events(audit_events, manifest_dir=resolved_manifest_dir)
+
         present_classes = [cls for cls, cnt in class_counts.items() if cnt > 0]
         upsert_source_registry(
             {
@@ -461,6 +484,7 @@ def convert_coco_to_yolo_seg(
             "manifest_path": str(manifest_path),
             "exclusions_report": str(exclusions_path),
             "annotation_review_queue": str(review_path),
+            "audit_trail_path": str(audit_trail_path),
             "annotation_type": "polygon_segmentation",
             "converted_images": len(records),
             "excluded_count": len(exclusions),
