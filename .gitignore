@@ -43,6 +43,7 @@ data/manifests/label_review.csv
 data/manifests/rejections_*.csv
 data/manifests/annotation_exclusions_*.csv
 data/manifests/annotation_review.csv
+data/manifests/annotation_audit_trail.csv
 data/manifests/train_manifest.csv
 data/manifests/val_manifest.csv
 data/manifests/test_manifest.csv

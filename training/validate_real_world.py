@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import csv
+from datetime import datetime, timezone
 import json
+import os
+import platform
+import statistics
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -48,12 +54,18 @@ def run_real_world_validation(
         )
 
     results: List[Dict[str, Any]] = []
+    latencies_ms: List[float] = []
     freshness_matches = 0
+    freshness_labeled = 0
     grade_matches = 0
+    grade_labeled = 0
     false_positives = 0
     false_negatives = 0
     true_positives = 0
     failures = 0
+    per_class_defects: Dict[str, Dict[str, int]] = defaultdict(lambda: {"tp": 0, "fp": 0, "fn": 0})
+    per_class_freshness: Dict[str, Dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
+    failure_cases: List[Dict[str, Any]] = []
 
     with ground_truth_csv.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -74,17 +86,22 @@ def run_real_world_validation(
             expected_grade = (row.get("expected_grade") or "").strip()
 
             try:
+                t0 = time.perf_counter()
                 prediction = analyzer.analyze_image(img_path.read_bytes(), "apple")
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             except Exception as exc:
                 failures += 1
                 results.append({"image_path": str(img_path), "error": f"{type(exc).__name__}: {exc}"})
+                failure_cases.append({"image_path": str(img_path), "reason": f"exception:{type(exc).__name__}"})
                 continue
 
             if not prediction.get("success"):
                 failures += 1
                 results.append({"image_path": str(img_path), "error": prediction.get("message")})
+                failure_cases.append({"image_path": str(img_path), "reason": f"api_error:{prediction.get('error')}"})
                 continue
 
+            latencies_ms.append(elapsed_ms)
             pred_freshness = str(prediction["ripeness"]["stage"]).strip().lower()
             pred_defects = {
                 str(d["type"]).strip().lower().replace(" ", "_").replace("-", "_")
@@ -94,10 +111,16 @@ def run_real_world_validation(
 
             freshness_ok = bool(expected_freshness) and pred_freshness == expected_freshness
             grade_ok = bool(expected_grade) and pred_grade == expected_grade
-            if freshness_ok:
-                freshness_matches += 1
-            if grade_ok:
-                grade_matches += 1
+            if expected_freshness:
+                freshness_labeled += 1
+                per_class_freshness[expected_freshness]["total"] += 1
+                if freshness_ok:
+                    freshness_matches += 1
+                    per_class_freshness[expected_freshness]["correct"] += 1
+            if expected_grade:
+                grade_labeled += 1
+                if grade_ok:
+                    grade_matches += 1
 
             fp_set = sorted(pred_defects - expected_defects)
             fn_set = sorted(expected_defects - pred_defects)
@@ -105,10 +128,32 @@ def run_real_world_validation(
             false_positives += len(fp_set)
             false_negatives += len(fn_set)
             true_positives += len(tp_set)
+            for cls_name in tp_set:
+                per_class_defects[cls_name]["tp"] += 1
+            for cls_name in fp_set:
+                per_class_defects[cls_name]["fp"] += 1
+            for cls_name in fn_set:
+                per_class_defects[cls_name]["fn"] += 1
+
+            if fp_set or fn_set or (expected_freshness and not freshness_ok) or (expected_grade and not grade_ok):
+                failure_cases.append(
+                    {
+                        "image_path": str(img_path),
+                        "expected_freshness": expected_freshness,
+                        "predicted_freshness": pred_freshness,
+                        "expected_grade": expected_grade,
+                        "predicted_grade": pred_grade,
+                        "false_positive_defects": fp_set,
+                        "false_negative_defects": fn_set,
+                        "lighting": (row.get("lighting") or "").strip(),
+                        "background": (row.get("background") or "").strip(),
+                    }
+                )
 
             results.append(
                 {
                     "image_path": str(img_path),
+                    "latency_ms": elapsed_ms,
                     "conditions": {
                         "lighting": (row.get("lighting") or "").strip(),
                         "background": (row.get("background") or "").strip(),
@@ -138,18 +183,68 @@ def run_real_world_validation(
             )
 
     evaluated = len(results) - failures
+    sorted_lat = sorted(latencies_ms)
+    p95_idx = min(len(sorted_lat) - 1, int(round(0.95 * (len(sorted_lat) - 1)))) if sorted_lat else 0
+    latency_summary = (
+        {
+            "mean_ms": round(statistics.mean(sorted_lat), 2),
+            "median_ms": round(statistics.median(sorted_lat), 2),
+            "p95_ms": round(sorted_lat[p95_idx], 2),
+            "min_ms": round(sorted_lat[0], 2),
+            "max_ms": round(sorted_lat[-1], 2),
+        }
+        if sorted_lat
+        else None
+    )
+
+    per_class_defect_metrics = {}
+    for cls_name, counts in sorted(per_class_defects.items()):
+        tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
+        per_class_defect_metrics[cls_name] = {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": round(tp / (tp + fp), 4) if (tp + fp) > 0 else None,
+            "recall": round(tp / (tp + fn), 4) if (tp + fn) > 0 else None,
+        }
+
+    per_class_freshness_metrics = {
+        cls_name: {
+            "total": counts["total"],
+            "correct": counts["correct"],
+            "accuracy": round(counts["correct"] / counts["total"], 4) if counts["total"] > 0 else None,
+        }
+        for cls_name, counts in sorted(per_class_freshness.items())
+    }
+
     summary = {
+        "validated_at": datetime.now(timezone.utc).isoformat(),
         "ground_truth_csv": str(ground_truth_csv),
+        "hardware": {
+            "device": status.get("device", "unknown"),
+            "platform": platform.platform(),
+            "processor": platform.processor() or platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "python_version": platform.python_version(),
+        },
         "total_rows": len(results),
         "evaluated": evaluated,
         "inference_failures": failures,
-        "freshness_exact_match_rate": round(freshness_matches / evaluated, 4) if evaluated > 0 else None,
-        "grade_exact_match_rate": round(grade_matches / evaluated, 4) if evaluated > 0 else None,
+        "latency_ms": latency_summary,
+        "freshness_exact_match_rate": round(freshness_matches / freshness_labeled, 4) if freshness_labeled > 0 else None,
+        "grade_exact_match_rate": round(grade_matches / grade_labeled, 4) if grade_labeled > 0 else None,
+        "per_class_freshness_metrics": per_class_freshness_metrics,
         "defect_label_counts": {
             "true_positives": true_positives,
             "false_positives": false_positives,
             "false_negatives": false_negatives,
         },
+        "per_class_defect_metrics": per_class_defect_metrics,
+        "common_failure_cases": failure_cases[:25],
+        "known_limitations": [
+            "Real-world smartphone accuracy depends on camera focus, lighting glare, and foreground occlusion.",
+            "Ensure all images in this test set were strictly excluded from training, validation, and tuning.",
+        ],
         "cases": results,
     }
 

@@ -198,6 +198,54 @@ def _collect_visualization_artifacts(save_dir: Path) -> list[str]:
     return artifacts
 
 
+def _count_split_ground_truth_instances(data_root: Path, split: str, names: Dict[int, str]) -> Dict[str, int]:
+    counts: Dict[str, int] = {name: 0 for name in names.values()}
+    labels_dir = data_root / "labels" / split
+    if not labels_dir.is_dir():
+        return counts
+    for label_file in sorted(labels_dir.glob("*.txt")):
+        for raw_line in label_file.read_text(encoding="utf-8").splitlines():
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            try:
+                cls_id = int(parts[0])
+            except ValueError:
+                continue
+            if cls_id in names:
+                counts[names[cls_id]] += 1
+    return counts
+
+
+def summarize_confusion_matrix_fp_fn(
+    cm_matrix: list[list[float]] | None,
+    names: Dict[int, str],
+) -> Dict[str, Dict[str, int | float | None]]:
+    """Derive per-class TP, FP, FN, precision, and recall from an Ultralytics (N+1)x(N+1) confusion matrix."""
+    if not cm_matrix:
+        return {}
+    num_classes = len(names)
+    summary: Dict[str, Dict[str, int | float | None]] = {}
+    for cls_id in range(num_classes):
+        if cls_id >= len(cm_matrix) or cls_id >= len(cm_matrix[cls_id]):
+            continue
+        tp = int(round(float(cm_matrix[cls_id][cls_id])))
+        row_total = int(round(sum(float(v) for v in cm_matrix[cls_id])))
+        col_total = int(round(sum(float(row[cls_id]) for row in cm_matrix if cls_id < len(row))))
+        fp = max(0, row_total - tp)
+        fn = max(0, col_total - tp)
+        precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
+        recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
+        summary[names[cls_id]] = {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": precision,
+            "recall": recall,
+        }
+    return summary
+
+
 def _load_provenance(data_root: Path) -> Dict[str, Any]:
     if PROVENANCE.is_file():
         try:
@@ -259,6 +307,32 @@ def evaluate_model(
     save_dir = Path(getattr(metrics, "save_dir", RUNS_DIR / "apple_defects_eval"))
     save_dir.mkdir(parents=True, exist_ok=True)
     visualization_artifacts = _collect_visualization_artifacts(save_dir)
+    test_instance_counts = _count_split_ground_truth_instances(data_root, split, names)
+    fp_fn_by_class = summarize_confusion_matrix_fp_fn(confusion_matrix_list, names)
+
+    non_zero_counts = [cnt for cnt in test_instance_counts.values() if cnt > 0]
+    class_imbalance_ratio = (
+        round(max(non_zero_counts) / min(non_zero_counts), 2)
+        if len(non_zero_counts) >= 2 and min(non_zero_counts) > 0
+        else None
+    )
+    insufficient_test_classes = [
+        cls_name for cls_name, cnt in test_instance_counts.items() if cnt < 20
+    ]
+
+    limitations = [
+        "Evaluates held-out apple defect segmentation split only; validate separately on unseen phone photos.",
+        "Defect area accuracy depends on foreground 'apple' polygon recall under varied lighting and occlusion.",
+    ]
+    if insufficient_test_classes:
+        limitations.append(
+            "Class(es) with fewer than 20 held-out test instances (metrics have high variance): "
+            + ", ".join(f"{c} ({test_instance_counts[c]})" for c in insufficient_test_classes)
+        )
+    if class_imbalance_ratio is not None and class_imbalance_ratio > 5.0:
+        limitations.append(
+            f"Test split class imbalance ratio is {class_imbalance_ratio}x; inspect per-class metrics carefully."
+        )
 
     summary: Dict[str, Any] = {
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
@@ -278,6 +352,9 @@ def evaluate_model(
         },
         "images_evaluated": image_count,
         "split_image_counts": split_image_counts,
+        "test_instance_counts": test_instance_counts,
+        "class_imbalance_ratio": class_imbalance_ratio,
+        "insufficient_test_classes": insufficient_test_classes,
         "box": {
             "precision": _safe_metric(box_group, "mp"),
             "recall": _safe_metric(box_group, "mr"),
@@ -293,11 +370,9 @@ def evaluate_model(
             "per_class": _extract_per_class_metrics(seg_group, names),
         },
         "confusion_matrix": confusion_matrix_list,
+        "false_positives_and_negatives": fp_fn_by_class,
         "visualization_artifacts": visualization_artifacts,
-        "known_limitations": [
-            "Evaluates held-out apple defect segmentation split only; validate on unseen phone photos.",
-            "Defect area accuracy depends on foreground 'apple' polygon recall under varied lighting and occlusion.",
-        ],
+        "known_limitations": limitations,
     }
 
     print(f"\n--- Apple Defect Segmentation Evaluation ({split} split, {image_count} images) ---")

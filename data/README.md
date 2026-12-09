@@ -136,15 +136,24 @@ Required 9-class mapping in `training/apple_defects.yaml`:
 
 Every labeled image **must** include at least one `0: apple` foreground polygon plus polygons for every visible defect (`1..8`). See [docs/DEFECT_ANNOTATION_GUIDE.md](../docs/DEFECT_ANNOTATION_GUIDE.md).
 
-### Package Unlabeled RGB Pools for CVAT / Labelme Annotation
+### Package & Pre-Screen Unlabeled RGB Pools for CVAT / Labelme Annotation
 
 ```bash
-# Export a polygon-ready batch (cvat_labels.json, labelme_labels.txt, batch_manifest.csv, REVIEW_CHECKLIST.md)
+# Pre-screen for resolution, sharpness, synthetic impulse noise (e.g. Roboflow salt-and-pepper crops),
+# and near-duplicates, then chunk into manageable 50-image annotator parts:
 python training/prepare_annotation_batch.py \
-  --batch-name phase5_apple_defects_batch_001 \
-  --max-images 200 \
-  --include-freshness-pool
+  --batch-name phase6_sultana_dslr_clean_batch \
+  --max-images 0 \
+  --source agmlsultana \
+  --include-freshness-pool \
+  --chunk-size 50 \
+  --min-resolution 400 \
+  --min-sharpness 20 \
+  --max-impulse-noise-ratio 0.002 \
+  --dedup-phash-threshold 6
 ```
+
+Every excluded candidate is logged to `batch_prescreening_exclusions.csv`. Visual inspection in Phase 6 confirmed that `agmlsultana` (`400` DSLR photos, `395` passing pre-screening) provides clean high-resolution whole apples ideal for polygon annotation, whereas `carlosripeness` contains Roboflow mosaic/salt-and-pepper-augmented crops that should be screened out before defect polygon tracing.
 
 ### Convert CVAT (COCO 1.0 JSON) or Labelme Polygons into Phase 3 Staging / YOLO Splits
 
@@ -189,8 +198,9 @@ python training/dataset_report.py
 ```
 
 Outputs:
-- `artifacts/annotation_validation_report.csv` and `artifacts/annotation_validation_summary.json`
-- `artifacts/annotation_previews/*.jpg` (color-coded polygon overlays rendered via Pillow—no OpenCV required)
+- `artifacts/annotation_validation_report.csv` and `artifacts/annotation_validation_summary.json` (detects duplicate/conflicting polygons, degenerate zero-area polygons, missing class-0 `apple` masks, and flags 4-point axis-aligned rectangle defect warnings)
+- `artifacts/annotation_previews/*.jpg` and `artifacts/annotation_previews/preview_qa_checklist.csv` (color-coded Pillow polygon overlays + persistent human QA sign-off ledger)
+- `data/manifests/annotation_audit_trail.csv` (lifecycle trail for `accepted`, `quarantined`, `ambiguous_review`, `corrected`, and `qa_approved` annotations)
 - `artifacts/dataset_report.json` and `artifacts/dataset_report.csv`
 
 ---

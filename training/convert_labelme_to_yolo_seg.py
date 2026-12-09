@@ -17,6 +17,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from training.annotation_audit import append_annotation_audit_events
 from training.data_utils import (
     DATA_DIR,
     MANIFEST_DIR,
@@ -522,6 +523,28 @@ def stage_labelme_to_manifest(
         by_key[key] = row
     write_csv(review_path, list(by_key.values()), ANNOTATION_REVIEW_FIELDS)
 
+    audit_events: List[Dict[str, str]] = [
+        {
+            "image_id": row["image_id"],
+            "source_dataset": source_name,
+            "status": "accepted",
+            "reason": "valid_labelme_polygons",
+            "artifact_path": row["current_path"],
+        }
+        for row in manifest_rows
+    ]
+    for excl in exclusions:
+        audit_events.append(
+            {
+                "image_id": "",
+                "source_dataset": source_name,
+                "status": "ambiguous_review" if excl["reason"] == "ambiguous_flagged_for_review" else "quarantined",
+                "reason": excl["reason"],
+                "artifact_path": excl["image_path"],
+            }
+        )
+    audit_trail_path = append_annotation_audit_events(audit_events, manifest_dir=resolved_manifest_dir)
+
     present_classes = [cls for cls, cnt in class_counts.items() if cnt > 0]
     upsert_source_registry(
         {
@@ -550,6 +573,7 @@ def stage_labelme_to_manifest(
         "manifest_path": str(manifest_path),
         "exclusions_report": str(exclusions_path),
         "annotation_review_queue": str(review_path),
+        "audit_trail_path": str(audit_trail_path),
         "annotation_type": "polygon_segmentation",
         "converted_images": len(manifest_rows),
         "excluded_count": len(exclusions),
