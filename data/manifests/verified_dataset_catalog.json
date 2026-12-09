@@ -1,0 +1,162 @@
+{
+  "catalog_version": "phase5-v1",
+  "audited_at": "2026-12-08",
+  "policy": {
+    "allowed_licenses": ["CC BY 4.0", "MIT", "CC0 1.0", "Apache-2.0"],
+    "excluded_licenses": ["CC BY-NC-ND 4.0", "CC BY-NC-SA 3.0", "UNSPECIFIED"],
+    "anti_fabrication_rule": "Never convert image-level classification labels or bounding boxes into fabricated polygon segmentation masks."
+  },
+  "sources": [
+    {
+      "dataset_id": "carlosripeness",
+      "name": "Carlosmg23/fruit-ripeness-12clases (derived from Fruit Ripeness v3 by Muhammad's Workspace)",
+      "source_url": "https://huggingface.co/datasets/Carlosmg23/fruit-ripeness-12clases",
+      "upstream_url": "https://universe.roboflow.com/muhammads-workspace-pehi8/fruit-ripeness-unjex-oenv5",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "permitted_usage": "Commercial and research use with attribution",
+      "status": "acquired_locally_raw_freshness",
+      "usable_images_observed": 1589,
+      "annotation_format": "ImageFolder class labels",
+      "annotation_type": "classification_only",
+      "supported_freshness_classes": ["fresh", "ripe", "overripe", "decayed"],
+      "supported_defect_rgb_pool": ["apple", "rot", "bruise", "dark_spot", "discoloration"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Image crops with classification labels only; no defect polygon masks. Requires manual CVAT/Labelme polygon annotation before YOLO11-seg training."
+    },
+    {
+      "dataset_id": "agmlsultana",
+      "name": "Fresh and Rotten Fruits Dataset — raw config (Sultana, Jahan, & Uddin, Data in Brief 2022)",
+      "source_url": "https://huggingface.co/datasets/Project-AgML/fresh_rotten_fruit_classification",
+      "upstream_url": "https://doi.org/10.17632/bdd69gyhv8.1",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "permitted_usage": "Commercial and research use with attribution",
+      "status": "acquired_locally_raw_freshness",
+      "usable_images_observed": 400,
+      "annotation_format": "ImageFolder class labels (raw non-augmented DSLR photos)",
+      "annotation_type": "classification_only",
+      "supported_freshness_classes": ["fresh", "decayed"],
+      "supported_defect_rgb_pool": ["apple", "rot", "mold", "discoloration"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Original DSLR images only (exclude pre-augmented config). Classification-only; requires manual CVAT/Labelme polygon tracing for defect segmentation."
+    },
+    {
+      "dataset_id": "mendeley_apple_defects_2025",
+      "name": "Mendeley Apple Defect Dataset (2025)",
+      "source_url": "https://data.mendeley.com/datasets/zwy59mxryb/1",
+      "upstream_url": "https://doi.org/10.17632/zwy59mxryb.1",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "permitted_usage": "Commercial and research use with attribution",
+      "status": "manual_download_required_mendeley_502",
+      "usable_images_observed": null,
+      "annotation_format": "Image-level defect class folders",
+      "annotation_type": "classification_only",
+      "supported_freshness_classes": [],
+      "supported_defect_rgb_pool": ["apple", "rot", "bruise", "dark_spot", "crack", "pest_damage"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Mendeley Data API returned HTTP 502 Bad Gateway during automated Phase 5 download check; download manually via browser and import with --task defects --annotation-type classification_only, then annotate polygons in CVAT/Labelme."
+    },
+    {
+      "dataset_id": "mendeley_good_bad_apple_2025",
+      "name": "Good and bad classification of apple (Mandal & Sarkar, 2025)",
+      "source_url": "https://data.mendeley.com/datasets/n2gsjb3vk3/1",
+      "upstream_url": "https://doi.org/10.17632/n2gsjb3vk3.1",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "permitted_usage": "Commercial and research use with attribution",
+      "status": "manual_download_required_mendeley_502",
+      "usable_images_observed": null,
+      "annotation_format": "Binary image-level class folders (Good / Bad)",
+      "annotation_type": "classification_only",
+      "supported_freshness_classes": [],
+      "supported_defect_rgb_pool": ["apple", "rot", "bruise", "cut", "crack", "discoloration"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Mendeley Data API returned HTTP 502 during automated check. Image-level labels only; requires manual polygon annotation for all defect regions."
+    },
+    {
+      "dataset_id": "mendeley_fruitnet_v3",
+      "name": "FruitNet: Indian Fruits Dataset with quality (Meshram & Patil, Data in Brief 2022)",
+      "source_url": "https://data.mendeley.com/datasets/b6fftwbr2v/3",
+      "upstream_url": "https://doi.org/10.17632/b6fftwbr2v.3",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "permitted_usage": "Commercial and research use with attribution",
+      "status": "manual_download_required_mendeley_502",
+      "usable_images_observed": null,
+      "annotation_format": "Image-level folders (Good, Bad, Mixed quality — Apple subset)",
+      "annotation_type": "classification_only",
+      "supported_freshness_classes": [],
+      "supported_defect_rgb_pool": ["apple", "rot", "bruise", "dark_spot", "discoloration"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Mendeley Data API returned HTTP 502 during automated check. Smartphone diversity is strong, but Good/Mixed/Bad labels require manual freshness review and manual CVAT/Labelme polygon tracing."
+    },
+    {
+      "dataset_id": "minneapple_agml",
+      "name": "MinneApple / Project-AgML apple_segmentation_minnesota (Hani et al., 2019)",
+      "source_url": "https://huggingface.co/datasets/Project-AgML/apple_segmentation_minnesota",
+      "upstream_url": "https://github.com/nicolaihaeni/MinneApple",
+      "license": "MIT",
+      "license_url": "https://opensource.org/licenses/MIT",
+      "permitted_usage": "Permissive commercial and research use with copyright notice",
+      "status": "verified_available_partial_apple_only",
+      "usable_images_observed": 670,
+      "annotation_format": "Pixel semantic segmentation masks (mode L grayscale PNG/Parquet, 1.24 GB)",
+      "annotation_type": "polygon_segmentation",
+      "supported_freshness_classes": [],
+      "supported_defect_rgb_pool": ["apple"],
+      "has_polygon_masks": true,
+      "restrictions_and_limitations": "Orchard tree canopy imagery containing ONLY class 0 (apple) masks and ZERO post-harvest surface defect classes (rot, mold, bruise, dark_spot, cut, crack, discoloration, pest_damage). Domain differs from close-up post-harvest grading."
+    },
+    {
+      "dataset_id": "roboflow_apple_defects_bbox",
+      "name": "Roboflow Universe Apple Defects Detection (appledefectdetection / appledefectsdetection)",
+      "source_url": "https://universe.roboflow.com/appledefectdetection/apple-defects-yafjq",
+      "upstream_url": "https://universe.roboflow.com/appledefectsdetection/apple-defect-detection-pkekm",
+      "license": "MIT / CC BY 4.0 (verify specific export version)",
+      "license_url": "https://opensource.org/licenses/MIT",
+      "permitted_usage": "Requires Roboflow account export; verify exact license per project version",
+      "status": "manual_download_required_bbox_only",
+      "usable_images_observed": null,
+      "annotation_format": "Bounding boxes (object detection)",
+      "annotation_type": "bbox_only",
+      "supported_freshness_classes": [],
+      "supported_defect_rgb_pool": ["apple", "rot", "bruise", "crack", "pest_damage"],
+      "has_polygon_masks": false,
+      "restrictions_and_limitations": "Bounding-box detection only; boxes MUST NOT be converted into synthetic polygon masks. Import only raw RGB images with --annotation-type bbox_only and trace true polygons in CVAT/Labelme."
+    }
+  ],
+  "excluded_sources": [
+    {
+      "name": "CIDIS Apple Defects Dataset (ICPRS 2024)",
+      "source_url": "https://github.com/cidis-vision/apple-defects",
+      "license": "UNSPECIFIED",
+      "reason": "No LICENSE file or SPDX license metadata in repository (verified via GitHub API). Also lacks class-0 apple foreground masks and 5 required defect classes."
+    },
+    {
+      "name": "FruitVision (Bijoy et al., Data in Brief 2025)",
+      "source_url": "https://data.mendeley.com/datasets/xkbjx8959c/2",
+      "license": "CC BY-NC-ND 4.0",
+      "reason": "NonCommercial-NoDerivatives license restricts derivative training corpora."
+    },
+    {
+      "name": "AppleScabFDs (InriaXagriscienceFM/applescabfds_classification)",
+      "source_url": "https://huggingface.co/datasets/InriaXagriscienceFM/applescabfds_classification",
+      "license": "CC BY-NC-ND 4.0",
+      "reason": "NonCommercial-NoDerivatives license and classification-only."
+    },
+    {
+      "name": "jiwon-ryu/apple-defect-images",
+      "source_url": "https://huggingface.co/datasets/jiwon-ryu/apple-defect-images",
+      "license": "CC BY 4.0",
+      "reason": "Empty Hugging Face dataset repository (0 image files; only README.md and .gitattributes verified via HF API)."
+    },
+    {
+      "name": "AppleCT (Zenodo 10.5281/zenodo.4212301)",
+      "source_url": "https://zenodo.org/records/4212301",
+      "license": "CC BY 4.0",
+      "reason": "Simulated parallel-beam X-ray CT internal slices, not 2D optical RGB produce photographs."
+    }
+  ]
+}
