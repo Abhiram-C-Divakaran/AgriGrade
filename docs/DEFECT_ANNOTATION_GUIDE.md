@@ -64,11 +64,17 @@ Coordinates must be normalized to 0..1 and each polygon needs at least three poi
 ## Conversion & QA commands
 
 ```bash
-# 1. Package unlabeled licensed RGB images with CVAT polygon schema, Labelme labels, and QA checklist
+# 1. Pre-screen & package unlabeled licensed RGB images into manageable 50-image CVAT/Labelme parts
 python training/prepare_annotation_batch.py \
-  --batch-name phase5_apple_defects_batch_001 \
-  --max-images 200 \
-  --include-freshness-pool
+  --batch-name phase6_sultana_dslr_clean_batch \
+  --max-images 0 \
+  --source agmlsultana \
+  --include-freshness-pool \
+  --chunk-size 50 \
+  --min-resolution 400 \
+  --min-sharpness 20 \
+  --max-impulse-noise-ratio 0.002 \
+  --dedup-phash-threshold 6
 
 # 2. Convert CVAT / COCO 1.0 polygon JSON export into Phase 3 staging (logging exclusions & ambiguous review)
 python training/convert_coco_to_yolo_seg.py \
