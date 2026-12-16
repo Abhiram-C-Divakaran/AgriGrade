@@ -12,7 +12,25 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from training.data_utils import ARTIFACTS_DIR, DATA_DIR, DEFECT_CLASSES, SUPPORTED_EXTENSIONS
+from training.data_utils import (
+    ARTIFACTS_DIR,
+    DATA_DIR,
+    DEFECT_CLASSES,
+    SUPPORTED_EXTENSIONS,
+    read_csv,
+    write_csv,
+)
+
+PREVIEW_QA_FIELDS = [
+    "preview_file",
+    "split",
+    "image_stem",
+    "classes_present",
+    "polygon_count",
+    "qa_status",
+    "reviewer",
+    "notes",
+]
 
 CLASS_COLORS: dict[int, tuple[int, int, int]] = {
     0: (34, 197, 94),   # apple: emerald green
@@ -57,8 +75,15 @@ def generate_annotation_previews(
     selected = candidates[: max(0, count)]
     output_dir = artifacts_dir / "annotation_previews"
     output_dir.mkdir(parents=True, exist_ok=True)
+    qa_csv = output_dir / "preview_qa_checklist.csv"
+    existing_qa = {
+        row.get("preview_file", ""): row
+        for row in read_csv(qa_csv)
+        if row.get("preview_file")
+    }
 
     rendered: list[str] = []
+    qa_rows: list[dict[str, str]] = []
     for split, image_path, label_path in selected:
         try:
             with Image.open(image_path) as opened:
@@ -68,6 +93,8 @@ def generate_annotation_previews(
 
         width, height = overlay.size
         draw = ImageDraw.Draw(overlay)
+        classes_seen: list[str] = []
+        poly_count = 0
 
         for raw in label_path.read_text(encoding="utf-8").splitlines():
             parts = raw.strip().split()
@@ -95,6 +122,9 @@ def generate_annotation_previews(
             draw.line(points + [points[0]], fill=color, width=2)
 
             label = DEFECT_CLASSES[class_id] if 0 <= class_id < len(DEFECT_CLASSES) else str(class_id)
+            if label not in classes_seen:
+                classes_seen.append(label)
+            poly_count += 1
             anchor_x, anchor_y = points[0]
             text_y = max(2, anchor_y - 12)
             draw.rectangle(
@@ -103,14 +133,34 @@ def generate_annotation_previews(
             )
             draw.text((anchor_x + 3, text_y + 1), label, fill=color)
 
-        destination = output_dir / f"{split}_{image_path.stem}.jpg"
+        preview_name = f"{split}_{image_path.stem}.jpg"
+        destination = output_dir / preview_name
         overlay.save(destination, format="JPEG", quality=90)
         rendered.append(str(destination))
+
+        prev = existing_qa.get(preview_name)
+        qa_rows.append(
+            {
+                "preview_file": preview_name,
+                "split": split,
+                "image_stem": image_path.stem,
+                "classes_present": ";".join(classes_seen),
+                "polygon_count": str(poly_count),
+                "qa_status": prev.get("qa_status", "pending") if prev else "pending",
+                "reviewer": prev.get("reviewer", "") if prev else "",
+                "notes": prev.get("notes", "") if prev else "",
+            }
+        )
+
+    write_csv(qa_csv, qa_rows, PREVIEW_QA_FIELDS)
+    pending_qa = sum(1 for r in qa_rows if r.get("qa_status", "").strip().lower() != "qa_approved")
 
     return {
         "candidates": len(candidates),
         "generated": len(rendered),
         "output_dir": str(output_dir),
+        "qa_checklist_csv": str(qa_csv),
+        "pending_human_qa": pending_qa,
         "files": rendered,
     }
 

@@ -48,6 +48,17 @@ def _make_distinct_image(
     return path
 
 
+def _distinct_defect_polygon(cid: int) -> str:
+    """Return a valid, distinct 5-vertex normalized YOLO polygon for defect class ``cid`` (1..8)."""
+    x0 = 0.10 + (cid - 1) * 0.10
+    x1 = x0 + 0.08
+    xm = (x0 + x1) / 2.0
+    return (
+        f"{cid} {xm:.4f} 0.2000 {x1:.4f} 0.2600 "
+        f"{x1 - 0.01:.4f} 0.3600 {x0 + 0.01:.4f} 0.3600 {x0:.4f} 0.2600"
+    )
+
+
 def test_data_utils_phash_and_image_validation(tmp_path: Path) -> None:
     img_a = _make_distinct_image(tmp_path / "a.jpg", seed=101)
     img_b = _make_distinct_image(tmp_path / "b.jpg", seed=202)
@@ -394,7 +405,7 @@ def test_prepare_all_data_readiness_gate_blocks_incomplete_and_passes_complete_f
     # Populate processed/apple_defects/{train,val,test} with valid polygons covering all 9 classes
     all_defect_lines = [
         "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
-        *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+        *[_distinct_defect_polygon(cid) for cid in range(1, 9)],
     ]
     for split in ("train", "val", "test"):
         seed_counter += 1
@@ -586,7 +597,7 @@ def test_full_end_to_end_phase3_pipeline_from_import_to_readiness_yes(tmp_path: 
     all_lines = "\n".join(
         [
             "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
-            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+            *[_distinct_defect_polygon(cid) for cid in range(1, 9)],
         ]
     ) + "\n"
     for i in range(3):
@@ -765,7 +776,7 @@ def test_prepare_all_data_8_step_orchestration_auto_splits_and_writes_full_repor
     all_lines = "\n".join(
         [
             "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
-            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+            *[_distinct_defect_polygon(cid) for cid in range(1, 9)],
         ]
     ) + "\n"
     for i in range(3):
@@ -944,7 +955,7 @@ def test_readiness_gate_negative_cases_license_corrupt_augmented_split_annotatio
     valid_poly = "\n".join(
         [
             "0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95",
-            *[f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)],
+            *[_distinct_defect_polygon(cid) for cid in range(1, 9)],
         ]
     ) + "\n"
     for i in range(3):
@@ -1176,11 +1187,11 @@ def test_readiness_gate_detects_missing_class_insufficient_defects_bad_schema_an
     # Deliberately omit class 8 (pest_damage) on one of the 3 images so pest_damage count = 2 (< min 3)
     full_lines = "\n".join(
         ["0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95"]
-        + [f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 9)]
+        + [_distinct_defect_polygon(cid) for cid in range(1, 9)]
     ) + "\n"
     no_pest_lines = "\n".join(
         ["0 0.05 0.05 0.95 0.05 0.95 0.95 0.05 0.95"]
-        + [f"{cid} 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4" for cid in range(1, 8)]
+        + [_distinct_defect_polygon(cid) for cid in range(1, 8)]
     ) + "\n"
     for i in range(3):
         seed += 1
