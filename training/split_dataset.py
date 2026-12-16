@@ -282,6 +282,7 @@ def split_staged_datasets(
                 for cls in FRESHNESS_CLASSES:
                     (out_root / split_name / cls).mkdir(parents=True, exist_ok=True)
 
+            freshness_manifest_rows: list[dict[str, str]] = []
             for cls_idx, cls in enumerate(FRESHNESS_CLASSES):
                 cls_clusters = clusters_per_class.get(cls, [])
                 if not cls_clusters:
@@ -305,6 +306,88 @@ def split_staged_datasets(
                             row["split"] = split_name
                             freshness_summary[split_name] += 1
                             freshness_by_class[split_name][row_cls] += 1
+                            try:
+                                rel_dest = str(dest.relative_to(data_dir.parent))
+                            except ValueError:
+                                rel_dest = str(dest)
+                            freshness_manifest_rows.append(
+                                {
+                                    "image_path": rel_dest,
+                                    "class": row_cls,
+                                    "split": split_name,
+                                    "image_id": row.get("image_id", ""),
+                                    "source_path": row.get("current_path", ""),
+                                    "original_filename": row.get("original_filename", ""),
+                                    "dataset_source": row.get("source_dataset", ""),
+                                    "source_url": row.get("source_url", ""),
+                                    "license": row.get("license", ""),
+                                    "sha256": row.get("sha256", ""),
+                                    "perceptual_hash": row.get("perceptual_hash", ""),
+                                    "parent_image_id": row.get("parent_image_id", ""),
+                                }
+                            )
+
+            # Synchronize processed freshness manifest & provenance JSON so evaluation reports
+            # never embed stale provenance from earlier legacy splits.
+            proc_manifest_path = data_dir / "processed" / "apple_freshness_manifest.csv"
+            freshness_manifest_rows.sort(key=lambda item: (item["split"], item["class"], item["image_id"]))
+            write_csv(
+                proc_manifest_path,
+                freshness_manifest_rows,
+                [
+                    "image_path",
+                    "class",
+                    "split",
+                    "image_id",
+                    "source_path",
+                    "original_filename",
+                    "dataset_source",
+                    "source_url",
+                    "license",
+                    "sha256",
+                    "perceptual_hash",
+                    "parent_image_id",
+                ],
+            )
+            used_sources = sorted({r["dataset_source"] for r in freshness_manifest_rows if r["dataset_source"]})
+            registry_by_name = {
+                src.get("dataset_name", "").strip(): src for src in load_source_registry(resolved_manifest_dir)
+            }
+            sources_meta = {
+                name: {
+                    "source_url": registry_by_name.get(name, {}).get("source_url", ""),
+                    "license": registry_by_name.get(name, {}).get("license", ""),
+                    "license_url": registry_by_name.get(name, {}).get("license_url", ""),
+                    "annotation_type": registry_by_name.get(name, {}).get("annotation_type", "classification_only"),
+                    "classes_available": registry_by_name.get(name, {}).get("classes_available", ""),
+                    "notes": registry_by_name.get(name, {}).get("notes", ""),
+                }
+                for name in used_sources
+            }
+            class_totals = {
+                cls: sum(freshness_by_class[s][cls] for s in ("train", "val", "test"))
+                for cls in FRESHNESS_CLASSES
+            }
+            try:
+                rel_manifest = str(proc_manifest_path.relative_to(data_dir.parent))
+            except ValueError:
+                rel_manifest = str(proc_manifest_path)
+            write_json(
+                data_dir / "processed" / "apple_freshness_provenance.json",
+                {
+                    "dataset_name": "AgriGrade Apple Freshness Classification",
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "sources": sources_meta,
+                    "total_images": sum(freshness_summary.values()),
+                    "class_distribution": class_totals,
+                    "split_distribution": freshness_by_class,
+                    "manifest_path": rel_manifest,
+                    "manifest_sha256": sha256_file(proc_manifest_path),
+                    "annotation_availability": "image-level 4-class freshness labels (fresh, ripe, overripe, decayed)",
+                    "leakage_prevention": "cluster-atomic Union-Find over parent_image_id session groups, sha256, and pHash <= 6 near-duplicates",
+                    "seed": seed,
+                },
+            )
 
     # --- 2. Defect segmentation splitting (YOLO11-seg images/ + labels/) ---
     if task in ("all", "defects"):
