@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import argparse
 import copy
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import platform
 import random
+import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -23,7 +31,42 @@ IMAGENET_STD = [0.229, 0.224, 0.225]
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "processed" / "apple_freshness"
 OUTPUT = ROOT / "models" / "apple_freshness_best.pt"
+REPORT_OUTPUT = ROOT / "runs" / "apple_freshness_training.json"
+PROVENANCE_PATH = ROOT / "data" / "processed" / "apple_freshness_provenance.json"
+DATASET_VERSION_PATH = ROOT / "data" / "manifests" / "dataset_version.json"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_json_if_present(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train EfficientNet-B0 Apple freshness classifier and write runs/apple_freshness_training.json."
+    )
+    parser.add_argument("--data", type=Path, default=DATA)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--report-output", type=Path, default=REPORT_OUTPUT)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--lr", type=float, default=LEARNING_RATE)
+    parser.add_argument("--seed", type=int, default=SEED)
+    return parser.parse_args()
 
 
 def set_reproducible_seed(seed: int = SEED) -> None:
@@ -139,34 +182,50 @@ def evaluate(
 
 
 def main() -> None:
-    set_reproducible_seed(SEED)
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    seed = args.seed
+    epochs = args.epochs
+    batch_size = args.batch_size
+    learning_rate = args.lr
+    data_dir = args.data
+    output_path = args.output
+    report_path = args.report_output
 
-    required = [DATA / "train", DATA / "val", DATA / "test"]
+    started_at = datetime.now(timezone.utc).isoformat()
+    start_perf = time.perf_counter()
+
+    set_reproducible_seed(seed)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    required = [data_dir / "train", data_dir / "val", data_dir / "test"]
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError(
             "Prepared freshness dataset is missing. Run "
-            "training/prepare_classifier_dataset.py first. Missing: " + ", ".join(missing)
+            "training/split_dataset.py --task freshness first. Missing: " + ", ".join(missing)
         )
 
-    train_ds = datasets.ImageFolder(DATA / "train", transform=train_transform)
-    val_ds = datasets.ImageFolder(DATA / "val", transform=eval_transform)
-    test_ds = datasets.ImageFolder(DATA / "test", transform=eval_transform)
+    train_ds = datasets.ImageFolder(data_dir / "train", transform=train_transform)
+    val_ds = datasets.ImageFolder(data_dir / "val", transform=eval_transform)
+    test_ds = datasets.ImageFolder(data_dir / "test", transform=eval_transform)
     validate_splits(train_ds, val_ds, test_ds)
 
+    dataset_version = _load_json_if_present(DATASET_VERSION_PATH)
+    provenance = _load_json_if_present(PROVENANCE_PATH)
+
     generator = torch.Generator()
-    generator.manual_seed(SEED)
+    generator.manual_seed(seed)
 
     train_loader = DataLoader(
         train_ds,
-        batch_size=BATCH_SIZE,
+        batch_size=batch_size,
         shuffle=True,
         num_workers=0,
         generator=generator,
     )
-    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-    test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=0)
 
     weights = models.EfficientNet_B0_Weights.DEFAULT
     model = models.efficientnet_b0(weights=weights)
@@ -176,29 +235,39 @@ def main() -> None:
     class_counts = torch.bincount(
         torch.tensor(train_ds.targets), minlength=len(train_ds.classes)
     ).float()
+    val_counts = torch.bincount(
+        torch.tensor(val_ds.targets), minlength=len(val_ds.classes)
+    )
+    test_counts = torch.bincount(
+        torch.tensor(test_ds.targets), minlength=len(test_ds.classes)
+    )
     class_weights = class_counts.sum() / torch.clamp(class_counts, min=1)
     class_weights = class_weights / class_weights.mean()
 
     criterion = nn.CrossEntropyLoss(weight=class_weights.to(DEVICE))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
 
     best_score = (-1.0, -1.0)
     best_val_metrics: dict[str, float] | None = None
     best_epoch = 0
     best_state = None
+    history: list[dict[str, Any]] = []
+
+    train_class_map = {name: int(class_counts[i].item()) for i, name in enumerate(train_ds.classes)}
+    val_class_map = {name: int(val_counts[i].item()) for i, name in enumerate(val_ds.classes)}
+    test_class_map = {name: int(test_counts[i].item()) for i, name in enumerate(test_ds.classes)}
+    class_weight_map = {name: round(float(class_weights[i].item()), 6) for i, name in enumerate(train_ds.classes)}
 
     print(f"Device: {DEVICE}")
-    print(f"Seed: {SEED}")
+    print(f"Seed: {seed}")
     print(f"Classes: {train_ds.classes}")
-    print(
-        f"Samples: train={len(train_ds)} val={len(val_ds)} test={len(test_ds)}"
-    )
-    print(
-        "Train class counts:",
-        {name: int(class_counts[i].item()) for i, name in enumerate(train_ds.classes)},
-    )
+    print(f"Samples: train={len(train_ds)} val={len(val_ds)} test={len(test_ds)}")
+    print("Train class counts:", train_class_map)
+    print("Val class counts:", val_class_map)
+    print("Test class counts:", test_class_map)
 
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, epochs + 1):
+        epoch_start = time.perf_counter()
         model.train()
         total = 0
         correct = 0
@@ -222,16 +291,18 @@ def main() -> None:
         train_loss = running_loss / max(total, 1)
         train_accuracy = correct / max(total, 1)
         val_metrics = evaluate(model, val_loader, criterion)
+        epoch_secs = round(time.perf_counter() - epoch_start, 2)
 
         print(
-            f"epoch={epoch:02d}/{EPOCHS:02d} "
+            f"epoch={epoch:02d}/{epochs:02d} "
             f"train_loss={train_loss:.4f} train_acc={train_accuracy:.4f} "
             f"val_loss={val_metrics['loss']:.4f} val_acc={val_metrics['accuracy']:.4f} "
-            f"val_macro_f1={val_metrics['macro_f1']:.4f}"
+            f"val_macro_f1={val_metrics['macro_f1']:.4f} ({epoch_secs:.1f}s)"
         )
 
         candidate_score = (val_metrics["macro_f1"], val_metrics["accuracy"])
-        if candidate_score > best_score:
+        is_best = candidate_score > best_score
+        if is_best:
             best_score = candidate_score
             best_val_metrics = val_metrics
             best_epoch = epoch
@@ -246,28 +317,120 @@ def main() -> None:
                         "mean": IMAGENET_MEAN,
                         "std": IMAGENET_STD,
                     },
-                    "seed": SEED,
+                    "seed": seed,
                     "best_epoch": best_epoch,
                     "best_val_accuracy": val_metrics["accuracy"],
                     "best_val_macro_f1": val_metrics["macro_f1"],
                     "best_val_loss": val_metrics["loss"],
+                    "dataset_version": dataset_version.get("version") if dataset_version else None,
+                    "provenance_manifest_sha256": provenance.get("manifest_sha256") if provenance else None,
+                    "trained_at": datetime.now(timezone.utc).isoformat(),
                     "split_counts": {
                         "train": len(train_ds),
                         "val": len(val_ds),
                         "test": len(test_ds),
                     },
                 },
-                OUTPUT,
+                output_path,
             )
-            print(f"Saved best checkpoint (epoch {best_epoch}): {OUTPUT}")
+            print(f"Saved best checkpoint (epoch {best_epoch}): {output_path}")
+
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": round(float(train_loss), 6),
+                "train_accuracy": round(float(train_accuracy), 6),
+                "val_loss": round(float(val_metrics["loss"]), 6),
+                "val_accuracy": round(float(val_metrics["accuracy"]), 6),
+                "val_macro_precision": round(float(val_metrics["macro_precision"]), 6),
+                "val_macro_recall": round(float(val_metrics["macro_recall"]), 6),
+                "val_macro_f1": round(float(val_metrics["macro_f1"]), 6),
+                "duration_seconds": epoch_secs,
+                "saved_best": is_best,
+            }
+        )
 
     if best_state is None or best_val_metrics is None:
         raise RuntimeError("Training completed without producing a checkpoint.")
 
     model.load_state_dict(best_state)
     test_metrics = evaluate(model, test_loader, criterion)
+    total_seconds = round(time.perf_counter() - start_perf, 2)
+    weights_sha256 = _file_sha256(output_path)
+    weights_size_bytes = output_path.stat().st_size
+
+    training_report = {
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": total_seconds,
+        "hardware": {
+            "device": str(DEVICE),
+            "cuda_available": bool(torch.cuda.is_available()),
+            "torch_version": torch.__version__,
+            "python_version": platform.python_version(),
+            "platform": platform.platform(),
+            "processor": platform.processor(),
+            "cpu_count": os.cpu_count(),
+            "torch_num_threads": torch.get_num_threads(),
+        },
+        "training_configuration": {
+            "architecture": "efficientnet_b0",
+            "pretrained_weights": "EfficientNet_B0_Weights.DEFAULT",
+            "seed": seed,
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            "optimizer": "AdamW",
+            "weight_decay": 1e-4,
+            "loss": "CrossEntropyLoss(class_balanced)",
+            "class_weights": class_weight_map,
+            "input_size": list(INPUT_SIZE),
+            "normalization": {"mean": IMAGENET_MEAN, "std": IMAGENET_STD},
+            "data_dir": str(data_dir),
+            "classes": train_ds.classes,
+        },
+        "dataset_version": dataset_version,
+        "dataset_provenance": provenance,
+        "split_counts": {
+            "train": len(train_ds),
+            "val": len(val_ds),
+            "test": len(test_ds),
+            "by_class": {
+                "train": train_class_map,
+                "val": val_class_map,
+                "test": test_class_map,
+            },
+        },
+        "checkpoint": {
+            "path": str(output_path),
+            "size_bytes": weights_size_bytes,
+            "sha256": weights_sha256,
+            "best_epoch": best_epoch,
+            "selection_metric": "(val_macro_f1, val_accuracy)",
+        },
+        "best_validation_metrics": {
+            "loss": round(float(best_val_metrics["loss"]), 6),
+            "accuracy": round(float(best_val_metrics["accuracy"]), 6),
+            "macro_precision": round(float(best_val_metrics["macro_precision"]), 6),
+            "macro_recall": round(float(best_val_metrics["macro_recall"]), 6),
+            "macro_f1": round(float(best_val_metrics["macro_f1"]), 6),
+        },
+        "held_out_test_summary": {
+            "samples": len(test_ds),
+            "loss": round(float(test_metrics["loss"]), 6),
+            "accuracy": round(float(test_metrics["accuracy"]), 6),
+            "macro_precision": round(float(test_metrics["macro_precision"]), 6),
+            "macro_recall": round(float(test_metrics["macro_recall"]), 6),
+            "macro_f1": round(float(test_metrics["macro_f1"]), 6),
+        },
+        "history": history,
+    }
+    report_path.write_text(json.dumps(training_report, indent=2), encoding="utf-8")
+
     print("\n--- Final Held-Out Test Evaluation ---")
     print(f"Best epoch: {best_epoch}")
+    print(f"Checkpoint SHA-256: {weights_sha256} ({weights_size_bytes} bytes)")
+    print(f"Training report: {report_path}")
     print(
         f"Best validation: acc={best_val_metrics['accuracy']:.4f} "
         f"macro_f1={best_val_metrics['macro_f1']:.4f}"
