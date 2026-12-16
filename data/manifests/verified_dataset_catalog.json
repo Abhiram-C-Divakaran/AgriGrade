@@ -16,13 +16,16 @@
       "license_url": "https://creativecommons.org/licenses/by/4.0/",
       "permitted_usage": "Commercial and research use with attribution",
       "status": "acquired_locally_raw_freshness",
-      "usable_images_observed": 1589,
+      "usable_images_observed": 1519,
+      "raw_files_on_disk": 1589,
+      "upstream_non_conflicting_rows": 1601,
+      "rejected_below_128px": 70,
       "annotation_format": "ImageFolder class labels",
       "annotation_type": "classification_only",
       "supported_freshness_classes": ["fresh", "ripe", "overripe", "decayed"],
       "supported_defect_rgb_pool": ["apple", "rot", "bruise", "dark_spot", "discoloration"],
       "has_polygon_masks": false,
-      "restrictions_and_limitations": "Image crops with classification labels only; no defect polygon masks. Requires manual CVAT/Labelme polygon annotation before YOLO11-seg training."
+      "restrictions_and_limitations": "Reconciled Phase 7 audit: 1,601 upstream non-conflicting rows -> 1,589 physical .jpg files saved on disk (12 download-filtered) -> 1,519 valid >=128px images (70 undersized crops rejected by validate_image). Contains Roboflow mosaic crops and impulse noise; no defect polygon masks."
     },
     {
       "dataset_id": "agmlsultana",

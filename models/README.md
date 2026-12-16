@@ -63,12 +63,34 @@ python -m uvicorn ml_backend.main:app --host 0.0.0.0 --port 8000
 
 | Artifact | Status | File Size & SHA-256 | Held-Out Test Metrics |
 | --- | --- | --- | --- |
-| `models/apple_freshness_best.pt` | **Trained & Evaluated Locally** (gitignored; EfficientNet-B0, 15 epochs, seed 42, CC BY 4.0 corpus of 1,863 unique apples) | `16,349,381` bytes (`15.6 MB`)<br>SHA-256: `eb88d031660e8fc04f966a5ea82eb3c5b9e53a4efc55e1a215ba597a7444e58b` | **305 unseen test images** (`runs/apple_freshness_eval.json`):<br>Accuracy: **79.67%** (`0.7967`), Macro F1: **0.7683**, Weighted F1: **0.7887**<br>Per-class F1: `ripe` **0.8632**, `decayed` **0.8439**, `fresh` **0.7949**, `overripe` **0.5714** (best val epoch 15: acc `0.8594`, macro-F1 `0.8434`) |
-| `models/apple_defects_best.pt` | **Not yet trained** (no public open-license dataset supplies polygon masks for all 9 required defect classes) | N/A | Run `python training/evaluate_defects.py` after training (`runs/apple_defects_eval.json`) |
+| `models/apple_freshness_best.pt` | **Trained & Evaluated Locally + Published as GitHub Prerelease Asset** (`model-apple-freshness-v0.1`; EfficientNet-B0, 15 epochs, seed 42, zero-leakage CC BY 4.0 corpus of `1,919` valid `>=128px` originals; best epoch 14) | `16,349,573` bytes (`15.59 MiB`)<br>SHA-256: `729783e6e0c87fda8c5e971bdcb7044efec2bbfdf4a2fc1845cf5ba239902a97` | **208 unseen held-out test images** (`runs/apple_freshness_eval.json`, `runs/apple_freshness_training.json`):<br>Accuracy: **88.46%** (`0.8846`), Macro Precision: **0.8748**, Macro Recall: **0.8776**, Macro F1: **0.8754**, Weighted F1: **0.8850**<br>Per-class F1: `decayed` **0.9091** (n=67), `fresh` **0.8909** (n=57), `ripe` **0.8780** (n=59), `overripe` **0.8235** (n=25) (best val epoch 14: acc `0.9121`, macro-F1 `0.9005`) |
+| `models/apple_defects_best.pt` | **Not yet trained — Blocked at Readiness Gate** (`0` human polygon annotations across all 9 required classes; `prepare_all_data.py` exits `3`) | N/A | Run `python training/evaluate_defects.py` only after real human polygon annotation passes `prepare_all_data.py` and `train_defects.py` completes (`runs/apple_defects_eval.json`) |
 
 The FastAPI service intentionally reports `ai_ready: false` (HTTP `503`, `ML_PARTIALLY_LOADED` when only the freshness model is loaded) until **both** checkpoints exist and load cleanly.
 
-## Artifact Distribution Guidelines (Fresh Installations)
+## Artifact Distribution & Download Instructions (Fresh Installations)
 
-- Store trained `.pt` checkpoints in **GitHub Releases** (attached as release assets), **Hugging Face Hub**, or institutional cloud storage alongside their `runs/*eval*.json` reports and dataset manifest CSVs.
-- Record SHA-256 checksums for released checkpoints so evaluators can verify integrity before starting the FastAPI service.
+Large `.pt` weights are never committed directly to Git. Reproducible model artifacts are distributed via **GitHub Releases** alongside `runs/apple_freshness_training.json`, `runs/apple_freshness_eval.json`, and `.sha256` checksum files:
+
+### Download `apple_freshness_best.pt` (`model-apple-freshness-v0.1`)
+
+- **Release URL:** `https://github.com/Abhiram-C-Divakaran/AgriGrade/releases/tag/model-apple-freshness-v0.1`
+- **Direct asset URL:** `https://github.com/Abhiram-C-Divakaran/AgriGrade/releases/download/model-apple-freshness-v0.1/apple_freshness_best.pt`
+- **Dataset version:** `apple-dataset-v0.1` (`1,919` valid originals: `1,472` train / `239` val / `208` test; `carlosripeness` + `agmlsultana`, CC BY 4.0)
+- **Expected SHA-256:** `729783e6e0c87fda8c5e971bdcb7044efec2bbfdf4a2fc1845cf5ba239902a97`
+
+```bash
+# Linux / macOS
+mkdir -p models
+curl -fL "https://github.com/Abhiram-C-Divakaran/AgriGrade/releases/download/model-apple-freshness-v0.1/apple_freshness_best.pt" -o models/apple_freshness_best.pt
+echo "729783e6e0c87fda8c5e971bdcb7044efec2bbfdf4a2fc1845cf5ba239902a97  models/apple_freshness_best.pt" | sha256sum -c -
+```
+
+```powershell
+# Windows PowerShell
+New-Item -ItemType Directory -Force -Path models | Out-Null
+Invoke-WebRequest -Uri "https://github.com/Abhiram-C-Divakaran/AgriGrade/releases/download/model-apple-freshness-v0.1/apple_freshness_best.pt" -OutFile "models/apple_freshness_best.pt"
+(Get-FileHash "models/apple_freshness_best.pt" -Algorithm SHA256).Hash.ToLower() -eq "729783e6e0c87fda8c5e971bdcb7044efec2bbfdf4a2fc1845cf5ba239902a97"
+```
+
+> **Important Scope Limitation:** `model-apple-freshness-v0.1` is a Phase 7 baseline trained on `1,919` valid CC BY 4.0 originals (still below the 1,000-image-per-class production target and not yet validated on 200+ unseen smartphone photos). Full custom Apple ML grading (`/api/analyze`) remains unavailable (`503`) until `models/apple_defects_best.pt` is also trained on human-verified 9-class polygon annotations.
